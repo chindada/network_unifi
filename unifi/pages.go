@@ -76,89 +76,107 @@ func (c *Client) Pages(ctx context.Context, id string, in CallInput, limit int) 
 			fail(InvalidParameter, "", "offset and limit belong to Pages")
 			return
 		}
-		if limit == 0 {
-			limit = op.Paging.DefaultLimit
+		pageLimit := limit
+		if pageLimit == 0 {
+			pageLimit = op.Paging.DefaultLimit
 		}
-		var offset int64
-		total := int64(-1)
-		seen := map[string]bool{}
-		for requests := 0; ; requests++ {
-			if requests == c.options.maxPageRequests {
-				fail(PagingInconsistent, "budget_exhausted", "")
-				return
-			}
-			query := url.Values{}
-			for k, v := range in.Query {
-				query[k] = append([]string(nil), v...)
-			}
-			query.Set("offset", strconv.FormatInt(offset, 10))
-			query.Set("limit", strconv.Itoa(limit))
-			resp, err := c.Call(ctx, id, CallInput{Path: in.Path, Query: query})
-			if err != nil {
-				yield(RawPage{}, err)
-				return
-			}
-			var env envelope
-			if json.Unmarshal(resp.RawBody(), &env) != nil || env.Offset == nil || env.Limit == nil ||
-				env.Count == nil || env.TotalCount == nil || env.Data == nil {
-				fail(PagingInconsistent, "envelope", "")
-				return
-			}
-			count := *env.Count
-			switch {
-			case *env.Offset != offset:
-				fail(PagingInconsistent, "offset_mismatch", "")
-				return
-			case count != int64(len(*env.Data)):
-				fail(PagingInconsistent, "count_mismatch", "")
-				return
-			case count > int64(limit):
-				fail(PagingInconsistent, "count_exceeds_limit", "")
-				return
-			case *env.TotalCount < 0:
-				fail(PagingInconsistent, "negative_total", "")
-				return
-			}
-			page := RawPage{Offset: offset, Limit: limit, Count: int(count), TotalCount: *env.TotalCount}
-			if total >= 0 && *env.TotalCount != total {
-				page.Warnings = append(page.Warnings, "total_changed")
-			}
-			total = *env.TotalCount
-			duplicate := false
-			for _, item := range *env.Data {
-				key, ok := inventory.ItemKey(id, item)
-				if ok && seen[key] {
-					duplicate = true
-					continue
-				}
-				if ok {
-					seen[key] = true
-				} else {
-					key = ""
-				}
-				page.Items = append(page.Items, item)
-				page.Keys = append(page.Keys, key)
-			}
-			if duplicate {
-				page.Warnings = append(page.Warnings, "duplicate_id")
-			}
-			next, inRange := nextOffset(offset, count)
-			if !yield(page, nil) {
-				return
-			}
-			if next >= total {
-				return
-			}
-			switch {
-			case count == 0:
-				fail(PagingInconsistent, "no_progress", "")
-				return
-			case !inRange:
-				fail(PagingInconsistent, "overflow", "")
-				return
-			}
-			offset = next
+		c.walkPages(ctx, op, in, pageLimit, yield)
+	}
+}
+
+// walkPages advances by the server's original count, before dropping duplicates.
+func (c *Client) walkPages(
+	ctx context.Context, op catalog.Operation, in CallInput, limit int, yield func(RawPage, error) bool,
+) {
+	var offset int64
+	total := int64(-1)
+	seen := map[string]bool{}
+	fail := func(class string) {
+		e := c.operationError(PagingInconsistent, op)
+		e.Classification = class
+		yield(RawPage{}, e)
+	}
+	for range c.options.maxPageRequests {
+		resp, err := c.Call(ctx, op.ID, pageInput(in, offset, limit))
+		if err != nil {
+			yield(RawPage{}, err)
+			return
 		}
+		env, class := decodePage(resp.RawBody(), offset, limit)
+		if class != "" {
+			fail(class)
+			return
+		}
+		page := RawPage{Offset: offset, Limit: limit, Count: int(*env.Count), TotalCount: *env.TotalCount}
+		if total >= 0 && page.TotalCount != total {
+			page.Warnings = append(page.Warnings, "total_changed")
+		}
+		total = page.TotalCount
+		page.addItems(op.ID, *env.Data, seen)
+		next, inRange := nextOffset(offset, *env.Count)
+		if !yield(page, nil) || next >= total {
+			return
+		}
+		switch {
+		case page.Count == 0:
+			fail("no_progress")
+			return
+		case !inRange:
+			fail("overflow")
+			return
+		}
+		offset = next
+	}
+	fail("budget_exhausted")
+}
+
+func pageInput(in CallInput, offset int64, limit int) CallInput {
+	query := url.Values{}
+	for k, v := range in.Query {
+		query[k] = append([]string(nil), v...)
+	}
+	query.Set("offset", strconv.FormatInt(offset, 10))
+	query.Set("limit", strconv.Itoa(limit))
+	return CallInput{Path: in.Path, Query: query}
+}
+
+func decodePage(body []byte, offset int64, limit int) (envelope, string) {
+	var env envelope
+	switch {
+	case json.Unmarshal(body, &env) != nil || env.Offset == nil || env.Limit == nil ||
+		env.Count == nil || env.TotalCount == nil || env.Data == nil:
+		return env, "envelope"
+	case *env.Offset != offset:
+		return env, "offset_mismatch"
+	case *env.Count != int64(len(*env.Data)):
+		return env, "count_mismatch"
+	case *env.Count > int64(limit):
+		return env, "count_exceeds_limit"
+	case *env.TotalCount < 0:
+		return env, "negative_total"
+	default:
+		return env, ""
+	}
+}
+
+func (p *RawPage) addItems(id string, items []json.RawMessage, seen map[string]bool) {
+	duplicate := false
+	for _, item := range items {
+		key, ok := inventory.ItemKey(id, item)
+		if ok && seen[key] {
+			duplicate = true
+			continue
+		}
+		if ok {
+			seen[key] = true
+		} else {
+			key = ""
+		}
+		p.Items = append(p.Items, item)
+		p.Keys = append(p.Keys, key)
+	}
+	if duplicate {
+		p.Warnings = append(p.Warnings, "duplicate_id")
 	}
 }
 

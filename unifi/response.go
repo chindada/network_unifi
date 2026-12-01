@@ -15,7 +15,10 @@ import (
 	"github.com/chindada/network_unifi/catalog"
 )
 
-const maxErrorBody = 64 << 10
+const (
+	maxErrorBody       = 64 << 10
+	classificationJSON = "json"
+)
 
 var safeStatusToken = regexp.MustCompile(`^[A-Za-z0-9._-]{1,128}$`)
 
@@ -37,10 +40,10 @@ type RawResponse struct {
 }
 
 // RawBody returns a defensive copy for explicit SDK decoding.
-func (r *RawResponse) RawBody() []byte { return bytes.Clone(r.rawBody) }
+func (r RawResponse) RawBody() []byte { return bytes.Clone(r.rawBody) }
 
 // RawHeaders returns a copy of the allowed headers for explicit SDK use.
-func (r *RawResponse) RawHeaders() http.Header { return r.rawHeaders.Clone() }
+func (r RawResponse) RawHeaders() http.Header { return r.rawHeaders.Clone() }
 
 // String renders only safe response metadata.
 func (r RawResponse) String() string {
@@ -65,14 +68,7 @@ func (c *Client) classify(req *http.Request, op catalog.Operation, resp *http.Re
 			Classification: redirectClass(req.URL, resp.Header.Get("Location"))}
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		data, err := io.ReadAll(io.LimitReader(resp.Body, maxErrorBody))
-		if err != nil {
-			failure := c.operationError(transportKind(err), op)
-			failure.Status, failure.rawBody = resp.StatusCode, data
-			return nil, failure
-		}
-		media, _, err := mime.ParseMediaType(resp.Header.Get("Content-Type"))
-		return nil, c.apiError(op, resp.StatusCode, data, err == nil && media == "application/json")
+		return nil, c.readAPIError(op, resp)
 	}
 	data, err := io.ReadAll(io.LimitReader(resp.Body, c.options.maxResponseBytes+1))
 	if err != nil {
@@ -85,23 +81,11 @@ func (c *Client) classify(req *http.Request, op catalog.Operation, resp *http.Re
 		return nil, &Error{Kind: UnexpectedEmptyBody, Status: resp.StatusCode}
 	}
 
-	mediaType := resp.Header.Get("Content-Type")
-	classification := "empty"
-	if len(data) != 0 {
-		media, _, err := mime.ParseMediaType(mediaType)
-		switch {
-		case mediaType == "":
-			classification = "content_type_absent"
-		case err != nil || media != "application/json":
-			classification = "non_json"
-		default:
-			classification = "json"
-		}
-		if op.SuccessBody && (classification != "json" || !json.Valid(data)) {
-			if classification == "json" {
-				classification = "invalid_json"
-			}
-			return nil, &Error{Kind: Decode, Status: resp.StatusCode, Classification: classification, rawBody: bytes.Clone(data[:min(len(data), maxErrorBody)])}
+	classification := classifyBody(resp.Header.Get("Content-Type"), data, op.SuccessBody)
+	if op.SuccessBody && classification != classificationJSON {
+		return nil, &Error{
+			Kind: Decode, Status: resp.StatusCode, Classification: classification,
+			rawBody: bytes.Clone(data[:min(len(data), maxErrorBody)]),
 		}
 	}
 
@@ -119,6 +103,35 @@ func (c *Client) classify(req *http.Request, op catalog.Operation, resp *http.Re
 	return result, nil
 }
 
+// classifyBody reports the body shape without exposing its contents.
+func classifyBody(mediaType string, data []byte, validateJSON bool) string {
+	if len(data) == 0 {
+		return "empty"
+	}
+	media, _, err := mime.ParseMediaType(mediaType)
+	switch {
+	case mediaType == "":
+		return "content_type_absent"
+	case err != nil || media != "application/json":
+		return "non_json"
+	case validateJSON && !json.Valid(data):
+		return "invalid_json"
+	default:
+		return classificationJSON
+	}
+}
+
+func (c *Client) readAPIError(op catalog.Operation, resp *http.Response) *Error {
+	data, err := io.ReadAll(io.LimitReader(resp.Body, maxErrorBody))
+	if err != nil {
+		failure := c.operationError(transportKind(err), op)
+		failure.Status, failure.rawBody = resp.StatusCode, data
+		return failure
+	}
+	media, _, mediaErr := mime.ParseMediaType(resp.Header.Get("Content-Type"))
+	return c.apiError(op, resp.StatusCode, data, mediaErr == nil && media == "application/json")
+}
+
 // apiError retains bounded bytes separately and exposes only allowlisted fields.
 func (c *Client) apiError(op catalog.Operation, status int, data []byte, isJSON bool) *Error {
 	kind := APIStatus
@@ -127,7 +140,12 @@ func (c *Client) apiError(op catalog.Operation, status int, data []byte, isJSON 
 	}
 	e := c.operationError(kind, op)
 	e.Status, e.rawBody = status, data
-	var fields struct{ Code, StatusName, RequestID, Timestamp string }
+	var fields struct {
+		Code       string `json:"code"`
+		StatusName string `json:"statusName"`
+		RequestID  string `json:"requestId"`
+		Timestamp  string `json:"timestamp"`
+	}
 	if !isJSON || json.Unmarshal(data, &fields) != nil {
 		return e
 	}

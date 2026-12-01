@@ -18,20 +18,13 @@ import (
 
 // CollectOptions selects the scope of one baseline run.
 // SiteID empty means every inventory site; ReferenceData adds the DPI and country lists.
-// ConsoleOrigin and ToolVersion are recorded verbatim; Now defaults to time.Now.
+// ConsoleOrigin and ToolVersion are recorded verbatim; Now defaults to [time.Now].
 type CollectOptions struct {
 	SiteID        string
 	ReferenceData bool
 	ConsoleOrigin string
 	ToolVersion   string
 	Now           func() time.Time
-}
-
-// referenceOperations lists reference-data sections in spec Section 13 step 12 order.
-var referenceOperations = []struct{ name, op string }{
-	{"dpiCategories", "getDpiApplicationCategories"},
-	{"dpiApplications", "getDpiApplications"},
-	{"countries", "getCountries"},
 }
 
 // Collect runs the spec Section 13 read-only GET sequence and returns the snapshot.
@@ -76,9 +69,18 @@ func Collect(ctx context.Context, c *unifi.Client, opts CollectOptions) (Snapsho
 		}
 	}
 	// Reference data is global and read last, in deterministic spec order.
-	for _, ref := range referenceOperations {
+	for _, ref := range []struct{ name, op string }{
+		{sectionDPICategories, catalog.GetDpiApplicationCategories},
+		{sectionDPIApplications, catalog.GetDpiApplications},
+		{sectionCountries, catalog.GetCountries},
+	} {
 		if !opts.ReferenceData {
-			s.ReferenceData[ref.name] = Section{Status: "skipped", Reason: "option_off", Sources: []string{ref.op}, Items: []SectionItem{}}
+			s.ReferenceData[ref.name] = Section{
+				Status:  statusSkipped,
+				Reason:  reasonOptionOff,
+				Sources: []string{ref.op},
+				Items:   []SectionItem{},
+			}
 			continue
 		}
 		a := newAcc(false)
@@ -90,28 +92,89 @@ func Collect(ctx context.Context, c *unifi.Client, opts CollectOptions) (Snapsho
 
 // collectSite reads one site's sections in spec Section 13 order and builds its graph.
 func collectSite(ctx context.Context, c *unifi.Client, site string) SiteSnapshot {
-	path := func(kv ...string) map[string]string {
-		m := map[string]string{"siteId": site}
-		for i := 0; i+1 < len(kv); i += 2 {
-			m[kv[i]] = kv[i+1]
-		}
-		return m
-	}
-	in := unifi.CallInput{Path: path()}
+	in := unifi.CallInput{Path: sitePath(site)}
 	list := func(op string, volatile bool, detailOp, idParam string) Section {
 		a := newAcc(volatile)
 		a.read(ctx, c, op, in, "body")
 		if detailOp != "" {
-			a.details(ctx, c, detailOp, func(key string) map[string]string { return path(idParam, key) })
+			a.details(
+				ctx,
+				c,
+				detailOp,
+				func(key string) map[string]string { return siteResourcePath(site, idParam, key) },
+			)
 		}
 		return a.done()
 	}
 	sec := map[string]Section{}
-	sec["networks"] = list("getNetworksOverviewPage", false, "getNetworkDetails", "networkId")
+	sec[sectionNetworks] = list("getNetworksOverviewPage", false, "getNetworkDetails", "networkId")
+	sec[sectionNetworkReferences] = collectNetworkReferences(ctx, c, site, sec[sectionNetworks])
+	sec["wans"] = list("getWansOverviewPage", false, "", "")
+	sec[sectionDevices] = list("getAdoptedDeviceOverviewPage", false, "getAdoptedDeviceDetails", "deviceId")
+	stats := newAcc(true)
+	stats.sec.Sources = []string{"getAdoptedDeviceLatestStatistics"}
+	for _, device := range sec[sectionDevices].Items {
+		stats.read(
+			ctx,
+			c,
+			"getAdoptedDeviceLatestStatistics",
+			unifi.CallInput{Path: siteResourcePath(site, "deviceId", device.Key)},
+			keyFromRequest,
+		)
+	}
+	sec[sectionDeviceStats] = stats.done()
+	sec[sectionClients] = list("getConnectedClientOverviewPage", true, "", "")
+	sec[sectionWiFi] = list("getWifiBroadcastPage", false, "getWifiBroadcastDetails", "wifiBroadcastId")
+	sec[sectionFirewallZones] = list("getFirewallZones", false, "", "")
+	sec[sectionFirewallPolicies] = list("getFirewallPolicies", false, "", "")
+	ordering := newAcc(false)
+	ordering.sec.Sources = []string{"getFirewallPolicyOrdering"}
+	for _, pair := range zonePairs(sec[sectionFirewallPolicies]) {
+		q := url.Values{"sourceFirewallZoneId": {pair[0]}, "destinationFirewallZoneId": {pair[1]}}
+		ordering.read(
+			ctx,
+			c,
+			"getFirewallPolicyOrdering",
+			unifi.CallInput{Path: sitePath(site), Query: q},
+			keyFromRequest,
+		)
+	}
+	sec[sectionFirewallOrdering] = ordering.done()
+	sec["aclRules"] = list("getAclRulePage", false, "", "")
+	aclOrder := newAcc(false)
+	aclOrder.read(ctx, c, "getAclRuleOrdering", in, keyFromRequest)
+	sec[sectionACLOrdering] = aclOrder.done()
+	sec["dnsPolicies"] = list("getDnsPolicyPage", false, "", "")
+	sec["trafficMatchingLists"] = list("getTrafficMatchingLists", false, "", "")
+	sec[sectionStacks] = list("getSwitchStackPage", false, "getSwitchStack", "switchStackId")
+	sec[sectionMLAG] = list("getMcLagDomainPage", false, "getMcLagDomain", "mcLagDomainId")
+	sec[sectionLAGs] = list("getLagPage", false, "getLag", "lagId")
+	sec["vpnServers"] = list("getVpnServerPage", false, "", "")
+	sec["siteToSiteVpnTunnels"] = list("getSiteToSiteVpnTunnelPage", false, "", "")
+	sec["radiusProfiles"] = list("getRadiusProfileOverviewPage", false, "", "")
+	sec["deviceTags"] = list("getDeviceTagPage", false, "", "")
+	rels, obs := relate(sec)
+	return SiteSnapshot{SiteID: site, Sections: sec, Relationships: rels, Observations: obs}
+}
+
+func sitePath(site string) map[string]string {
+	return map[string]string{"siteId": site}
+}
+
+func siteResourcePath(site, parameter, key string) map[string]string {
+	return map[string]string{"siteId": site, parameter: key}
+}
+
+// collectNetworkReferences gathers the independently fetched references of each network.
+func collectNetworkReferences(ctx context.Context, c *unifi.Client, site string, networks Section) Section {
 	refs := newAcc(false)
 	refs.sec.Sources = []string{"getNetworkReferences"}
-	for _, network := range sec["networks"].Items {
-		col, err := c.Read(ctx, "getNetworkReferences", unifi.CallInput{Path: path("networkId", network.Key)})
+	for _, network := range networks.Items {
+		col, err := c.Read(
+			ctx,
+			"getNetworkReferences",
+			unifi.CallInput{Path: siteResourcePath(site, "networkId", network.Key)},
+		)
 		if err != nil {
 			refs.fail(err)
 			continue
@@ -129,9 +192,20 @@ func collectSite(ctx context.Context, c *unifi.Client, site string) SiteSnapshot
 			}
 			prefix := "/referenceResources/" + strconv.Itoa(wire)
 			claimed = append(claimed, prefix+"/")
-			refs.sec.Items = append(refs.sec.Items, SectionItem{Key: network.Key + "," + kind, KeySource: "request",
-				Projection: inventory.Projection{Schema: "Network reference resource", Fields: fields,
-					Deviations: rebase(parent.Deviations, prefix, true), UnknownFields: rebase(parent.UnknownFields, prefix, false)}})
+			refs.sec.Items = append(
+				refs.sec.Items,
+				SectionItem{Key: network.Key + "," + kind, KeySource: keyFromRequest,
+					Projection: inventory.Projection{
+						Schema: "Network reference resource",
+						Fields: fields,
+						Deviations: rebase(
+							parent.Deviations,
+							prefix,
+							true,
+						),
+						UnknownFields: rebase(parent.UnknownFields, prefix, false),
+					}},
+			)
 		}
 		// Envelope and rejected-child deviations have no surviving item: keep them as fixed
 		// section diagnostics ("schema_deviation:<code>:<networkId><pointer>"), evaluated as G2.
@@ -142,41 +216,7 @@ func collectSite(ctx context.Context, c *unifi.Client, site string) SiteSnapshot
 			}
 		}
 	}
-	sec["networkReferences"] = refs.done()
-	sec["wans"] = list("getWansOverviewPage", false, "", "")
-	sec["devices"] = list("getAdoptedDeviceOverviewPage", false, "getAdoptedDeviceDetails", "deviceId")
-	stats := newAcc(true)
-	stats.sec.Sources = []string{"getAdoptedDeviceLatestStatistics"}
-	for _, device := range sec["devices"].Items {
-		stats.read(ctx, c, "getAdoptedDeviceLatestStatistics", unifi.CallInput{Path: path("deviceId", device.Key)}, "request")
-	}
-	sec["deviceStatistics"] = stats.done()
-	sec["clients"] = list("getConnectedClientOverviewPage", true, "", "")
-	sec["wifiBroadcasts"] = list("getWifiBroadcastPage", false, "getWifiBroadcastDetails", "wifiBroadcastId")
-	sec["firewallZones"] = list("getFirewallZones", false, "", "")
-	sec["firewallPolicies"] = list("getFirewallPolicies", false, "", "")
-	ordering := newAcc(false)
-	ordering.sec.Sources = []string{"getFirewallPolicyOrdering"}
-	for _, pair := range zonePairs(sec["firewallPolicies"]) {
-		q := url.Values{"sourceFirewallZoneId": {pair[0]}, "destinationFirewallZoneId": {pair[1]}}
-		ordering.read(ctx, c, "getFirewallPolicyOrdering", unifi.CallInput{Path: path(), Query: q}, "request")
-	}
-	sec["firewallPolicyOrdering"] = ordering.done()
-	sec["aclRules"] = list("getAclRulePage", false, "", "")
-	aclOrder := newAcc(false)
-	aclOrder.read(ctx, c, "getAclRuleOrdering", in, "request")
-	sec["aclRuleOrdering"] = aclOrder.done()
-	sec["dnsPolicies"] = list("getDnsPolicyPage", false, "", "")
-	sec["trafficMatchingLists"] = list("getTrafficMatchingLists", false, "", "")
-	sec["switchStacks"] = list("getSwitchStackPage", false, "getSwitchStack", "switchStackId")
-	sec["mcLagDomains"] = list("getMcLagDomainPage", false, "getMcLagDomain", "mcLagDomainId")
-	sec["lags"] = list("getLagPage", false, "getLag", "lagId")
-	sec["vpnServers"] = list("getVpnServerPage", false, "", "")
-	sec["siteToSiteVpnTunnels"] = list("getSiteToSiteVpnTunnelPage", false, "", "")
-	sec["radiusProfiles"] = list("getRadiusProfileOverviewPage", false, "", "")
-	sec["deviceTags"] = list("getDeviceTagPage", false, "", "")
-	rels, obs := relate(sec)
-	return SiteSnapshot{SiteID: site, Sections: sec, Relationships: rels, Observations: obs}
+	return refs.done()
 }
 
 // objectPositions returns the wire indexes of the object elements of referenceResources,

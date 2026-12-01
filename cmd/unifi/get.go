@@ -58,20 +58,11 @@ func runGet(ctx context.Context, s settings, args []string, o output) int {
 		return o.fail(usage, err.Error())
 	}
 	o.scrub = c.Scrub
-	if slices.ContainsFunc(op.PathParams, func(p catalog.Parameter) bool { return p.Name == "siteId" }) && in.Path["siteId"] == "" {
-		if cfg.SiteID != "" {
-			in.Path["siteId"] = cfg.SiteID
-		} else {
-			sites, err := listSites(ctx, c)
-			if err != nil {
-				return o.fail(failure, err.Error())
-			}
-			names := []string{"specify --path siteId=<UUID> or UNIFI_SITE_ID. Available sites:"}
-			for _, site := range sites {
-				names = append(names, site.ID+" "+site.Name)
-			}
-			return o.fail(usage, strings.Join(names, "\n"))
+	if needsSite(op, in) {
+		if cfg.SiteID == "" {
+			return reportAvailableSites(ctx, c, o)
 		}
+		in.Path["siteId"] = cfg.SiteID
 	}
 	result, err := get(ctx, c, op, in, *allPages)
 	if err != nil {
@@ -82,6 +73,23 @@ func runGet(ctx context.Context, s settings, args []string, o output) int {
 		return o.fail(failure, err.Error())
 	}
 	return o.write(result, false)
+}
+
+func needsSite(op catalog.Operation, in unifi.CallInput) bool {
+	return in.Path["siteId"] == "" &&
+		slices.ContainsFunc(op.PathParams, func(p catalog.Parameter) bool { return p.Name == "siteId" })
+}
+
+func reportAvailableSites(ctx context.Context, c *unifi.Client, o output) int {
+	sites, err := listSites(ctx, c)
+	if err != nil {
+		return o.fail(failure, err.Error())
+	}
+	names := []string{"specify --path siteId=<UUID> or UNIFI_SITE_ID. Available sites:"}
+	for _, site := range sites {
+		names = append(names, site.ID+" "+site.Name)
+	}
+	return o.fail(usage, strings.Join(names, "\n"))
 }
 
 // pageView records validated paging fields and projected items only.
@@ -99,21 +107,7 @@ type pageView struct {
 func get(ctx context.Context, c *unifi.Client, op catalog.Operation, in unifi.CallInput, allPages bool) (any, error) {
 	pageSpec, paged := inventory.PageItem(op.ID)
 	if allPages {
-		views := []pageView{}
-		for page, err := range c.Pages(ctx, op.ID, in, 0) {
-			if err != nil {
-				return nil, err
-			}
-			items, err := projectItems(pageSpec.Schema, page.Items)
-			if err != nil {
-				return nil, err
-			}
-			views = append(views, pageView{page.Offset, page.Limit, page.Count, page.TotalCount, items, page.Warnings})
-		}
-		return struct {
-			OperationID string     `json:"operationId"`
-			Pages       []pageView `json:"pages"`
-		}{op.ID, views}, nil
+		return getAllPages(ctx, c, op.ID, in, pageSpec)
 	}
 	resp, err := c.Call(ctx, op.ID, in)
 	if err != nil {
@@ -121,36 +115,72 @@ func get(ctx context.Context, c *unifi.Client, op catalog.Operation, in unifi.Ca
 	}
 	reply := resp.RawBody()
 	if !paged {
-		projected, ok, err := inventory.Project(op.ResponseSchema, reply)
-		if err != nil {
-			return nil, err
+		projected, ok, projectErr := inventory.Project(op.ResponseSchema, reply)
+		if projectErr != nil {
+			return nil, projectErr
 		}
 		if !ok {
 			return resp, nil
 		}
 		return projected, nil
 	}
-	var envelope struct {
-		Offset       *int64
-		Limit, Count *int
-		TotalCount   *int64
-		Data         *[]json.RawMessage
+	return projectPage(resp, reply, pageSpec.Schema)
+}
+
+func getAllPages(
+	ctx context.Context,
+	c *unifi.Client,
+	id string,
+	in unifi.CallInput,
+	spec inventory.PageItemSpec,
+) (any, error) {
+	views := []pageView{}
+	for page, err := range c.Pages(ctx, id, in, 0) {
+		if err != nil {
+			return nil, err
+		}
+		items, projectErr := projectItems(spec.Schema, page.Items)
+		if projectErr != nil {
+			return nil, projectErr
+		}
+		views = append(views, pageView{page.Offset, page.Limit, page.Count, page.TotalCount, items, page.Warnings})
 	}
-	if err := json.Unmarshal(reply, &envelope); err != nil || envelope.Offset == nil || envelope.Limit == nil || envelope.Count == nil || envelope.TotalCount == nil || envelope.Data == nil {
+	return struct {
+		OperationID string     `json:"operationId"`
+		Pages       []pageView `json:"pages"`
+	}{id, views}, nil
+}
+
+// responseMetadata holds the same four fields as the single-page CLI response.
+type responseMetadata struct {
+	Status         int    `json:"status"`
+	OperationID    string `json:"operationId"`
+	Classification string `json:"classification"`
+	BodyBytes      int    `json:"bodyBytes"`
+}
+
+func projectPage(resp *unifi.RawResponse, reply []byte, schema string) (any, error) {
+	var envelope struct {
+		Offset     *int64             `json:"offset"`
+		Limit      *int               `json:"limit"`
+		Count      *int               `json:"count"`
+		TotalCount *int64             `json:"totalCount"`
+		Data       *[]json.RawMessage `json:"data"`
+	}
+	if json.Unmarshal(reply, &envelope) != nil || envelope.Offset == nil || envelope.Limit == nil ||
+		envelope.Count == nil || envelope.TotalCount == nil || envelope.Data == nil {
 		return nil, errors.New("invalid page envelope")
 	}
-	items, err := projectItems(pageSpec.Schema, *envelope.Data)
+	items, err := projectItems(schema, *envelope.Data)
 	if err != nil {
 		return nil, err
 	}
 	return struct {
-		Status         int    `json:"status"`
-		OperationID    string `json:"operationId"`
-		Classification string `json:"classification"`
-		BodyBytes      int    `json:"bodyBytes"`
+		responseMetadata
 		pageView
 	}{
-		resp.Status, resp.OperationID, resp.Classification, resp.BodyBytes, pageView{*envelope.Offset, *envelope.Limit, *envelope.Count, *envelope.TotalCount, items, nil},
+		responseMetadata{resp.Status, resp.OperationID, resp.Classification, resp.BodyBytes},
+		pageView{*envelope.Offset, *envelope.Limit, *envelope.Count, *envelope.TotalCount, items, nil},
 	}, nil
 }
 

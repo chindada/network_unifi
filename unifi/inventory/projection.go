@@ -16,6 +16,7 @@ import (
 	"errors"
 	"io"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -56,23 +57,33 @@ var ErrBody = errors.New("inventory: response body is not a JSON object")
 var (
 	uuidPattern  = regexp.MustCompile(`^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$`)
 	tokenPattern = regexp.MustCompile(`^[A-Z0-9_]{1,64}$`)
-	pointerEsc   = strings.NewReplacer("~", "~0", "/", "~1")
-	rootSet      = func() map[string]bool {
-		set := make(map[string]bool, len(projectionRoots))
-		for _, name := range projectionRoots {
-			set[name] = true
-		}
-		return set
-	}()
-	// addressingSchemas own the fields that Addressing represents; Fields omits them so
-	// an invalid prefix string can never be persisted verbatim.
-	addressingSchemas = map[string]bool{
-		"Gateway Managed IPv4 Configuration": true, "Switch Managed IPv4 Configuration": true,
-		"Network IPv6 Configuration": true, "IPv6 Static Configuration": true,
-		"Prefix delegation IPv6 Configuration": true,
-	}
-	addressingKeys = map[string]bool{"hostIpAddress": true, "prefixLength": true, "additionalHostIpSubnets": true}
 )
+
+const (
+	additionalSubnets    = "additionalHostIpSubnets"
+	networkDetailsSchema = "Network details"
+	passphraseField      = "passphrase"
+	saeConfigField       = "saeConfiguration"
+	radiusConfigField    = "radiusConfiguration"
+	radiusProfileID      = "profileId"
+	gatewayV4Schema      = "Gateway Managed IPv4 Configuration"
+	staticV6Schema       = "IPv6 Static Configuration"
+	delegatedV6Schema    = "Prefix delegation IPv6 Configuration"
+	hostAddressField     = "hostIpAddress"
+	prefixLengthField    = "prefixLength"
+	switchV4Schema       = "Switch Managed IPv4 Configuration"
+	networkV6Schema      = "Network IPv6 Configuration"
+)
+
+// usesAddressRecords identifies fields represented by normalized addressing records.
+func usesAddressRecords(schema, key string) bool {
+	switch schema {
+	case gatewayV4Schema, switchV4Schema,
+		networkV6Schema, staticV6Schema, delegatedV6Schema:
+		return key == hostAddressField || key == prefixLengthField || key == additionalSubnets
+	}
+	return false
+}
 
 // ProjectedSchemas lists the schema names that Project accepts, sorted.
 func ProjectedSchemas() []string { return append([]string(nil), projectionRoots...) }
@@ -81,7 +92,7 @@ func ProjectedSchemas() []string { return append([]string(nil), projectionRoots.
 // It returns ok=false without error when schemaName has no projection.
 // Example: Project("Site overview", []byte(`{"id":"…","name":"Default"}`)).
 func Project(schemaName string, body json.RawMessage) (Projection, bool, error) {
-	if !rootSet[schemaName] {
+	if _, found := slices.BinarySearch(projectionRoots, schemaName); !found {
 		return Projection{}, false, nil
 	}
 	dec := json.NewDecoder(bytes.NewReader(body))
@@ -100,7 +111,7 @@ func Project(schemaName string, body json.RawMessage) (Projection, bool, error) 
 	p := Projection{Schema: schemaName}
 	w := walker{p: &p}
 	p.Fields = w.object(schemaName, obj, "", true)
-	if schemaName == "Network details" && !p.Unknown {
+	if schemaName == networkDetailsSchema && !p.Unknown {
 		p.Addressing = w.addressing(obj, p.Variant)
 	}
 	sort.Strings(p.Deviations)
@@ -117,48 +128,29 @@ func (w *walker) deviate(code, pointer string) {
 
 // object projects obj as schema name, resolving a discriminator to its variant first.
 func (w *walker) object(name string, obj map[string]any, pointer string, root bool) map[string]any {
-	spec := schemaTable[name]
-	if spec.discriminator != "" {
-		value, _ := obj[spec.discriminator].(string)
-		if variant, ok := spec.mapping[value]; ok {
-			if root {
-				w.p.Variant = value
-			}
-			name, spec = variant, schemaTable[variant]
-		} else if root {
-			w.p.Unknown = true
-			w.p.Variant = "invalid"
-			if tokenPattern.MatchString(value) {
-				w.p.Variant = value
-			}
-		} else {
-			w.deviate("unknown_variant", pointer+"/"+pointerEsc.Replace(spec.discriminator))
-		}
-	}
+	name, spec := w.variant(name, obj, pointer, root)
 	for _, key := range spec.required {
 		if value, ok := obj[key]; !ok || value == nil {
-			w.deviate("missing_required", pointer+"/"+pointerEsc.Replace(key))
+			w.deviate("missing_required", pointer+"/"+escapePointer(key))
 		}
 	}
 	out := map[string]any{}
 	for key, value := range obj {
-		path := pointer + "/" + pointerEsc.Replace(key)
+		path := pointer + "/" + escapePointer(key)
 		prop, known := spec.props[key]
 		switch {
 		case !known:
 			w.p.UnknownFields = append(w.p.UnknownFields, path)
-		case value == nil, addressingSchemas[name] && addressingKeys[key]:
+		case value == nil, usesAddressRecords(name, key):
 			// JSON null equals absence because the archive declares no nullable fields.
-		case key == "passphrase":
+		case key == passphraseField:
 			text, _ := value.(string)
 			out[key] = map[string]any{"redacted": true, "present": text != ""}
-		case key == "saeConfiguration":
+		case key == saeConfigField:
 			out[key] = map[string]any{"present": true}
-		case key == "radiusConfiguration":
-			if m, ok := value.(map[string]any); ok {
-				if id, ok := m["profileId"].(string); ok && uuidPattern.MatchString(id) {
-					out[key] = map[string]any{"profileId": id}
-				}
+		case key == radiusConfigField:
+			if profile, ok := radiusProfile(value); ok {
+				out[key] = profile
 			}
 		default:
 			if projected, ok := w.value(prop, value, path); ok {
@@ -167,6 +159,44 @@ func (w *walker) object(name string, obj map[string]any, pointer string, root bo
 		}
 	}
 	return out
+}
+
+// variant keeps unknown discriminator values out of the projection except fixed tokens.
+func (w *walker) variant(name string, obj map[string]any, pointer string, root bool) (string, schemaSpec) {
+	spec := schemaTable[name]
+	if spec.discriminator == "" {
+		return name, spec
+	}
+	value, _ := obj[spec.discriminator].(string)
+	if variant, ok := spec.mapping[value]; ok {
+		if root {
+			w.p.Variant = value
+		}
+		return variant, schemaTable[variant]
+	}
+	if !root {
+		w.deviate("unknown_variant", pointer+"/"+escapePointer(spec.discriminator))
+		return name, spec
+	}
+	w.p.Unknown = true
+	w.p.Variant = "invalid"
+	if tokenPattern.MatchString(value) {
+		w.p.Variant = value
+	}
+	return name, spec
+}
+
+func escapePointer(key string) string {
+	return strings.ReplaceAll(strings.ReplaceAll(key, "~", "~0"), "/", "~1")
+}
+
+func radiusProfile(value any) (map[string]any, bool) {
+	config, _ := value.(map[string]any)
+	id, _ := config[radiusProfileID].(string)
+	if !uuidPattern.MatchString(id) {
+		return nil, false
+	}
+	return map[string]any{radiusProfileID: id}, true
 }
 
 // value projects one property value according to its archived shape.
@@ -179,7 +209,7 @@ func (w *walker) value(prop propSpec, value any, path string) (any, bool) {
 		}
 		out := make([]any, 0, len(items))
 		for i, item := range items {
-			if projected, ok := w.single(prop.ref, item, path+"/"+strconv.Itoa(i)); ok {
+			if projected, valid := w.single(prop.ref, item, path+"/"+strconv.Itoa(i)); valid {
 				out = append(out, projected)
 			}
 		}

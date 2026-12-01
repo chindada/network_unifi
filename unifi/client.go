@@ -11,6 +11,13 @@ import (
 	"github.com/chindada/network_unifi/catalog"
 )
 
+const (
+	defaultCallTimeout      = 30 * time.Second
+	defaultMaxResponseBytes = 16 << 20
+	defaultRPS              = 5
+	defaultMaxPageRequests  = 1000
+)
+
 // Client sends catalogued GET requests. Its gate keeps network operations sequential.
 type Client struct {
 	// cfg is a pointer so that fmt's reflection over a Client value prints an address
@@ -98,13 +105,18 @@ func New(cfg Config, opts ...Option) (*Client, error) {
 	if err != nil {
 		return nil, err
 	}
-	options := clientOptions{timeout: 30 * time.Second, maxResponseBytes: 16 << 20, rps: 5, maxPageRequests: 1000}
+	options := clientOptions{
+		timeout:          defaultCallTimeout,
+		maxResponseBytes: defaultMaxResponseBytes,
+		rps:              defaultRPS,
+		maxPageRequests:  defaultMaxPageRequests,
+	}
 	for _, opt := range opts {
 		if opt == nil {
 			return nil, invalidConfig("client option")
 		}
-		if err := opt(&options); err != nil {
-			return nil, err
+		if optionErr := opt(&options); optionErr != nil {
+			return nil, optionErr
 		}
 	}
 	transport, err := newTransport(cfg)
@@ -153,5 +165,10 @@ func (c *Client) Call(ctx context.Context, id string, in CallInput) (*RawRespons
 
 // operationError attaches only scrubbed catalog identifiers to a local error.
 func (c *Client) operationError(kind Kind, op catalog.Operation) *Error {
-	return &Error{Kind: kind, OperationID: c.Scrub(op.ID), Method: c.Scrub(op.Method), PathTemplate: c.Scrub(op.PathTemplate)}
+	return &Error{
+		Kind:         kind,
+		OperationID:  c.Scrub(op.ID),
+		Method:       c.Scrub(op.Method),
+		PathTemplate: c.Scrub(op.PathTemplate),
+	}
 }

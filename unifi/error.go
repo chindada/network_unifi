@@ -63,4 +63,4 @@ func (e Error) MarshalJSON() ([]byte, error) {
 }
 
 // RawBody explicitly returns a defensive copy of the bounded server error body.
-func (e *Error) RawBody() []byte { return bytes.Clone(e.rawBody) }
+func (e Error) RawBody() []byte { return bytes.Clone(e.rawBody) }

@@ -60,18 +60,18 @@ func withConfiguredAddressing(fields map[string]any, records []AddressRecord) ma
 		return fields
 	}
 	for _, r := range records {
-		prefix, err := netip.ParsePrefix(r.Prefix)
+		prefix, prefixErr := netip.ParsePrefix(r.Prefix)
 		cfg, ok := out[r.Family+"Configuration"].(map[string]any)
-		if r.Evidence != "configured" || r.Invalid != "" || err != nil || !ok {
+		if r.Evidence != evidenceConfigured || r.Invalid != "" || prefixErr != nil || !ok {
 			continue
 		}
 		bits := strconv.Itoa(prefix.Bits())
 		switch r.Role {
-		case "primary":
-			cfg["hostIpAddress"], cfg["prefixLength"] = r.HostAddress, json.Number(bits)
+		case addressRolePrimary:
+			cfg[hostAddressField], cfg[prefixLengthField] = r.HostAddress, json.Number(bits)
 		case "additional":
-			list, _ := cfg["additionalHostIpSubnets"].([]any)
-			cfg["additionalHostIpSubnets"] = append(list, r.HostAddress+"/"+bits)
+			list, _ := cfg[additionalSubnets].([]any)
+			cfg[additionalSubnets] = append(list, r.HostAddress+"/"+bits)
 		}
 	}
 	return out
@@ -80,7 +80,13 @@ func withConfiguredAddressing(fields map[string]any, records []AddressRecord) ma
 // decodeUnion is used by generated unions: it records the discriminator value, decodes a
 // known variant into the pointer returned by its allocator, or keeps the (already
 // allowlisted) object in unknown for any other value.
-func decodeUnion(data []byte, discriminator string, variant *string, unknown *json.RawMessage, targets map[string]func() any) error {
+func decodeUnion(
+	data []byte,
+	discriminator string,
+	variant *string,
+	unknown *json.RawMessage,
+	targets map[string]func() any,
+) error {
 	var probe map[string]json.RawMessage
 	if err := json.Unmarshal(data, &probe); err != nil {
 		return err

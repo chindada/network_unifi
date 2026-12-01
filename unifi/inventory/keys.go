@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
-	"sort"
 	"strconv"
 	"strings"
 
@@ -30,47 +29,99 @@ type PageItemSpec struct {
 	KeyKind  KeyKind
 }
 
-// pageItems covers the 23 archived operations that accept offset/limit.
-// TestTypedReadProjection checks every row against the archive's data.items schema.
-var pageItems = map[string]PageItemSpec{
-	"getAclRulePage":                 {"ACL ruleObject", "id", KeyUUID},
-	"getAdoptedDeviceOverviewPage":   {"Adopted device overview", "id", KeyUUID},
-	"getConnectedClientOverviewPage": {"Client overview", "id", KeyUUID},
-	"getCountries":                   {"Country Definition", "code", KeyCode},
-	"getDeviceTagPage":               {"Device tag", "id", KeyUUID},
-	"getDnsPolicyPage":               {"DNS policy", "id", KeyUUID},
-	"getDpiApplicationCategories":    {"DPI category", "id", KeyInt},
-	"getDpiApplications":             {"DPI application", "id", KeyInt},
-	"getFirewallPolicies":            {"Firewall policy", "id", KeyUUID},
-	"getFirewallZones":               {"Firewall zone", "id", KeyUUID},
-	"getLagPage":                     {"LAG details", "id", KeyUUID},
-	"getMcLagDomainPage":             {"IntegrationMcLagDomainDto", "id", KeyUUID},
-	"getNetworksOverviewPage":        {"Network overview", "id", KeyUUID},
-	"getPendingDevicePage":           {"Device pending adoption", "macAddress", KeyMAC},
-	"getRadiusProfileOverviewPage":   {"Radius Profile Overview", "id", KeyUUID},
-	"getSiteOverviewPage":            {"Site overview", "id", KeyUUID},
-	"getSiteToSiteVpnTunnelPage":     {"Site-to-site VPN tunnel overview", "id", KeyUUID},
-	"getSwitchStackPage":             {"IntegrationSwitchStackDto", "id", KeyUUID},
-	"getTrafficMatchingLists":        {"Traffic matching list", "id", KeyUUID},
-	"getVouchers":                    {"Hotspot voucher details", "id", KeyUUID},
-	"getVpnServerPage":               {"VPN server overview", "id", KeyUUID},
-	"getWansOverviewPage":            {"WAN overview", "id", KeyUUID},
-	"getWifiBroadcastPage":           {"Wifi broadcast overview", "id", KeyUUID},
-}
+const (
+	codeKeyField    = "code"
+	macAddressField = "macAddress"
+)
 
-// PageItem returns the item schema and key rule for a paged operation.
+// These names match the archived OpenAPI item schemas, including its capitalization.
+const (
+	schemaACLRule                  = "ACL ruleObject"
+	schemaAdoptedDeviceOverview    = "Adopted device overview"
+	schemaConnectedClientOverview  = "Client overview"
+	schemaCountries                = "Country Definition"
+	schemaDeviceTag                = "Device tag"
+	schemaDNSPolicy                = "DNS policy"
+	schemaDpiApplicationCategories = "DPI category"
+	schemaDpiApplications          = "DPI application"
+	schemaFirewallPolicies         = "Firewall policy"
+	schemaFirewallZones            = "Firewall zone"
+	schemaLag                      = "LAG details"
+	schemaMcLagDomain              = "IntegrationMcLagDomainDto"
+	schemaNetworksOverview         = "Network overview"
+	schemaPendingDevice            = "Device pending adoption"
+	schemaRadiusProfileOverview    = "Radius Profile Overview"
+	schemaSiteOverview             = "Site overview"
+	schemaSiteToSiteVpnTunnel      = "Site-to-site VPN tunnel overview"
+	schemaSwitchStack              = "IntegrationSwitchStackDto"
+	schemaTrafficMatchingLists     = "Traffic matching list"
+	schemaVpnServer                = "VPN server overview"
+	schemaWansOverview             = "WAN overview"
+	schemaWifiBroadcast            = "Wifi broadcast overview"
+)
+
+// PageItem returns the archived item schema and stable key rule for a paged operation.
 func PageItem(operationID string) (PageItemSpec, bool) {
-	spec, ok := pageItems[operationID]
-	return spec, ok
+	switch operationID {
+	case catalog.GetAclRulePage:
+		return PageItemSpec{schemaACLRule, "id", KeyUUID}, true
+	case catalog.GetAdoptedDeviceOverviewPage:
+		return PageItemSpec{schemaAdoptedDeviceOverview, "id", KeyUUID}, true
+	case catalog.GetConnectedClientOverviewPage:
+		return PageItemSpec{schemaConnectedClientOverview, "id", KeyUUID}, true
+	case catalog.GetCountries:
+		return PageItemSpec{schemaCountries, codeKeyField, KeyCode}, true
+	case catalog.GetDeviceTagPage:
+		return PageItemSpec{schemaDeviceTag, "id", KeyUUID}, true
+	case catalog.GetDnsPolicyPage:
+		return PageItemSpec{schemaDNSPolicy, "id", KeyUUID}, true
+	case catalog.GetDpiApplicationCategories:
+		return PageItemSpec{schemaDpiApplicationCategories, "id", KeyInt}, true
+	case catalog.GetDpiApplications:
+		return PageItemSpec{schemaDpiApplications, "id", KeyInt}, true
+	case catalog.GetFirewallPolicies:
+		return PageItemSpec{schemaFirewallPolicies, "id", KeyUUID}, true
+	case catalog.GetFirewallZones:
+		return PageItemSpec{schemaFirewallZones, "id", KeyUUID}, true
+	case catalog.GetLagPage:
+		return PageItemSpec{schemaLag, "id", KeyUUID}, true
+	case catalog.GetMcLagDomainPage:
+		return PageItemSpec{schemaMcLagDomain, "id", KeyUUID}, true
+	case catalog.GetNetworksOverviewPage:
+		return PageItemSpec{schemaNetworksOverview, "id", KeyUUID}, true
+	case catalog.GetPendingDevicePage:
+		return PageItemSpec{schemaPendingDevice, macAddressField, KeyMAC}, true
+	case catalog.GetRadiusProfileOverviewPage:
+		return PageItemSpec{schemaRadiusProfileOverview, "id", KeyUUID}, true
+	case catalog.GetSiteOverviewPage:
+		return PageItemSpec{schemaSiteOverview, "id", KeyUUID}, true
+	case catalog.GetSiteToSiteVpnTunnelPage:
+		return PageItemSpec{schemaSiteToSiteVpnTunnel, "id", KeyUUID}, true
+	case catalog.GetSwitchStackPage:
+		return PageItemSpec{schemaSwitchStack, "id", KeyUUID}, true
+	case catalog.GetTrafficMatchingLists:
+		return PageItemSpec{schemaTrafficMatchingLists, "id", KeyUUID}, true
+	case catalog.GetVouchers:
+		return PageItemSpec{"Hotspot voucher details", "id", KeyUUID}, true
+	case catalog.GetVpnServerPage:
+		return PageItemSpec{schemaVpnServer, "id", KeyUUID}, true
+	case catalog.GetWansOverviewPage:
+		return PageItemSpec{schemaWansOverview, "id", KeyUUID}, true
+	case catalog.GetWifiBroadcastPage:
+		return PageItemSpec{schemaWifiBroadcast, "id", KeyUUID}, true
+	default:
+		return PageItemSpec{}, false
+	}
 }
 
-// PageOperations lists the paged operation IDs, sorted.
+// PageOperations lists the paged operation IDs, sorted in catalog order.
 func PageOperations() []string {
-	ids := make([]string, 0, len(pageItems))
-	for id := range pageItems {
-		ids = append(ids, id)
+	var ids []string
+	for _, op := range catalog.All() {
+		if _, ok := PageItem(op.ID); ok {
+			ids = append(ids, op.ID)
+		}
 	}
-	sort.Strings(ids)
 	return ids
 }
 
@@ -78,7 +129,7 @@ func PageOperations() []string {
 // ok is false when the operation is not paged or the key is missing or malformed.
 // Example: ItemKey("getPendingDevicePage", item) yields "aa:bb:cc:dd:ee:ff".
 func ItemKey(operationID string, item json.RawMessage) (string, bool) {
-	spec, ok := pageItems[operationID]
+	spec, ok := PageItem(operationID)
 	if !ok {
 		return "", false
 	}
@@ -122,7 +173,8 @@ func NormalizeMAC(text string) (string, bool) {
 	if len(hex) != 12 || strings.Trim(hex, "0123456789abcdef") != "" {
 		return "", false
 	}
-	parts := make([]string, 6)
+	const octets = 6
+	parts := make([]string, octets)
 	for i := range parts {
 		parts[i] = hex[2*i : 2*i+2]
 	}

@@ -16,7 +16,8 @@ type Secret struct{ value string }
 
 // NewSecret validates a key for programmatic configuration without putting it in errors.
 func NewSecret(value string) (Secret, error) {
-	if value == "" || strings.ContainsFunc(value, func(r rune) bool { return unicode.IsSpace(r) || unicode.IsControl(r) }) {
+	if value == "" ||
+		strings.ContainsFunc(value, func(r rune) bool { return unicode.IsSpace(r) || unicode.IsControl(r) }) {
 		return Secret{}, invalidConfig("UNIFI_API_KEY")
 	}
 	return Secret{value}, nil
@@ -40,5 +41,6 @@ func (cfg Config) Scrub(text string) string {
 	if key == "" {
 		return text
 	}
-	return strings.NewReplacer(url.QueryEscape(key), redacted, url.PathEscape(key), redacted, key, redacted).Replace(text)
+	return strings.NewReplacer(url.QueryEscape(key), redacted, url.PathEscape(key), redacted, key, redacted).
+		Replace(text)
 }

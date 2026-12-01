@@ -115,11 +115,34 @@ type Observation struct {
 	Sources []inventory.Source `json:"sources,omitempty"`
 }
 
+const (
+	sectionDeviceStats       = "deviceStatistics"
+	sectionNetworkReferences = "networkReferences"
+	sectionNetworks          = "networks"
+	sectionDevices           = "devices"
+	sectionWiFi              = "wifiBroadcasts"
+	sectionFirewallZones     = "firewallZones"
+	sectionFirewallPolicies  = "firewallPolicies"
+	sectionFirewallOrdering  = "firewallPolicyOrdering"
+	sectionACLOrdering       = "aclRuleOrdering"
+	sectionClients           = "clients"
+	sectionStacks            = "switchStacks"
+	sectionMLAG              = "mcLagDomains"
+	sectionLAGs              = "lags"
+	sectionDPICategories     = "dpiCategories"
+	sectionDPIApplications   = "dpiApplications"
+	sectionCountries         = "countries"
+	statusSkipped            = "skipped"
+	reasonOptionOff          = "option_off"
+	keyFromRequest           = "request"
+	referenceClient          = "CLIENT"
+)
+
 // Incomplete reports whether any evaluated section is not ok (reference data skipped as
 // option_off is ignored) or a requested site is absent; the CLI maps it to exit code 3.
 func (s Snapshot) Incomplete() bool {
 	bad := func(sec Section) bool {
-		return sec.Status != "ok" && !(sec.Status == "skipped" && sec.Reason == "option_off")
+		return sec.Status != "ok" && (sec.Status != statusSkipped || sec.Reason != reasonOptionOff)
 	}
 	if bad(s.SiteInventory) || bad(s.PendingDevices) {
 		return true
@@ -168,9 +191,14 @@ func WriteSnapshot(path string, s Snapshot, scrub func(string) string) error {
 		return err
 	}
 	var data bytes.Buffer
-	if err := json.Indent(&data, safe, "", "  "); err != nil {
+	if err = json.Indent(&data, safe, "", "  "); err != nil {
 		return err
 	}
+	return writePrivateSnapshot(path, append(data.Bytes(), '\n'))
+}
+
+func writePrivateSnapshot(path string, data []byte) error {
+	const privateFileMode = 0o600
 	dir := filepath.Dir(path)
 	if err := privateDir(dir); err != nil {
 		return err
@@ -179,17 +207,17 @@ func WriteSnapshot(path string, s Snapshot, scrub func(string) string) error {
 	if err != nil {
 		return err
 	}
-	defer os.Remove(tmp.Name())
-	if _, err := tmp.Write(append(data.Bytes(), '\n')); err != nil {
-		tmp.Close()
-		return err
+	defer func() { _ = os.Remove(tmp.Name()) }()
+	_, writeErr := tmp.Write(data)
+	if writeErr == nil {
+		writeErr = tmp.Chmod(privateFileMode)
 	}
-	if err := tmp.Chmod(0o600); err != nil {
-		tmp.Close()
-		return err
+	closeErr := tmp.Close()
+	if writeErr != nil {
+		return writeErr
 	}
-	if err := tmp.Close(); err != nil {
-		return err
+	if closeErr != nil {
+		return closeErr
 	}
 	return os.Rename(tmp.Name(), path)
 }
@@ -220,9 +248,13 @@ func RedactJSON(data []byte, scrub func(string) string) ([]byte, error) {
 
 // sectionError keeps only fixed fields of a unifi error.
 func sectionError(err error) *SectionError {
-	var e *unifi.Error
-	if errors.As(err, &e) {
-		return &SectionError{Kind: string(e.Kind), Status: e.Status, Classification: e.Classification, OperationID: e.OperationID}
+	if e, ok := errors.AsType[*unifi.Error](err); ok {
+		return &SectionError{
+			Kind:           string(e.Kind),
+			Status:         e.Status,
+			Classification: e.Classification,
+			OperationID:    e.OperationID,
+		}
 	}
 	return &SectionError{Kind: "unknown"}
 }

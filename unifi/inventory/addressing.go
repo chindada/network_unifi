@@ -28,30 +28,52 @@ type Source struct {
 	Pointer     string `json:"pointer"`
 }
 
-const addressingOperation = "getNetworkDetails"
+const (
+	addressingOperation = "getNetworkDetails"
+	variantGateway      = "GATEWAY"
+	variantSwitch       = "SWITCH"
+	interfaceStatic     = "STATIC"
+	interfaceDelegated  = "PREFIX_DELEGATION"
+	addressRolePrimary  = "primary"
+	evidenceConfigured  = "configured"
+	invalidCIDR         = "not_cidr"
+	minIPv4Prefix       = 8
+	maxIPv4Prefix       = 30
+	minIPv6Prefix       = 64
+	maxIPv6Prefix       = 127
+)
 
 // addressing derives records from a GATEWAY or SWITCH network details object.
 // Order: IPv4 primary, IPv4 additional, IPv6 primary, IPv6 additional.
 func (w *walker) addressing(obj map[string]any, variant string) []AddressRecord {
-	if variant != "GATEWAY" && variant != "SWITCH" {
+	if variant != variantGateway && variant != variantSwitch {
 		return nil
 	}
 	var records []AddressRecord
 	if v4, ok := obj["ipv4Configuration"].(map[string]any); ok {
-		records = append(records, w.primary("ipv4", v4, "/ipv4Configuration", 8, 30)...)
+		records = append(records, w.primary("ipv4", v4, "/ipv4Configuration", minIPv4Prefix, maxIPv4Prefix)...)
 		records = append(records, w.additional("ipv4", v4, "/ipv4Configuration")...)
 	}
-	if v6, ok := obj["ipv6Configuration"].(map[string]any); ok && variant == "GATEWAY" {
+	if v6, ok := obj["ipv6Configuration"].(map[string]any); ok && variant == variantGateway {
 		switch v6["interfaceType"] {
-		case "STATIC":
-			records = append(records, w.primary("ipv6", v6, "/ipv6Configuration", 64, 127)...)
-		case "PREFIX_DELEGATION":
+		case interfaceStatic:
+			records = append(records, w.primary("ipv6", v6, "/ipv6Configuration", minIPv6Prefix, maxIPv6Prefix)...)
+		case interfaceDelegated:
 			wan, _ := v6["prefixDelegationWanInterfaceId"].(string)
 			if !uuidPattern.MatchString(wan) {
 				wan = ""
 			}
-			records = append(records, AddressRecord{Family: "ipv6", Role: "primary", Prefix: "unknown", Evidence: "unknown",
-				WanID: wan, Source: Source{addressingOperation, "/ipv6Configuration/prefixDelegationWanInterfaceId"}})
+			records = append(
+				records,
+				AddressRecord{
+					Family:   "ipv6",
+					Role:     addressRolePrimary,
+					Prefix:   "unknown",
+					Evidence: "unknown",
+					WanID:    wan,
+					Source:   Source{addressingOperation, "/ipv6Configuration/prefixDelegationWanInterfaceId"},
+				},
+			)
 		}
 		records = append(records, w.additional("ipv6", v6, "/ipv6Configuration")...)
 	}
@@ -61,31 +83,35 @@ func (w *walker) addressing(obj map[string]any, variant string) []AddressRecord 
 // primary builds the record from hostIpAddress and prefixLength. A parseable prefix
 // outside the archive's narrower bounds [lo, hi] is kept and adds a prefix_bound deviation.
 func (w *walker) primary(family string, cfg map[string]any, base string, lo, hi int) []AddressRecord {
-	host, hasHost := cfg["hostIpAddress"]
-	length, hasLength := cfg["prefixLength"]
+	host, hasHost := cfg[hostAddressField]
+	length, hasLength := cfg[prefixLengthField]
 	if !hasHost || !hasLength || host == nil || length == nil {
 		return nil
 	}
-	record := AddressRecord{Family: family, Role: "primary", Source: Source{addressingOperation, base + "/hostIpAddress"}}
+	record := AddressRecord{
+		Family: family,
+		Role:   addressRolePrimary,
+		Source: Source{addressingOperation, base + "/" + hostAddressField},
+	}
 	text, _ := host.(string)
 	addr, err := netip.ParseAddr(text)
 	number, isNumber := length.(json.Number)
 	bits, intErr := strconv.Atoi(string(number))
 	switch {
 	case err != nil || addr.Zone() != "":
-		record.Invalid = "not_cidr"
+		record.Invalid = invalidCIDR
 	case !familyMatches(family, addr):
 		record.Invalid = "family_mismatch"
 	case !isNumber || intErr != nil:
-		record.Invalid = "not_cidr"
+		record.Invalid = invalidCIDR
 	case bits < 0 || bits > addr.BitLen():
 		record.Invalid = "prefix_length_out_of_range"
 	default:
 		record.Prefix = netip.PrefixFrom(addr, bits).Masked().String()
 		record.HostAddress = addr.String()
-		record.Evidence = "configured"
+		record.Evidence = evidenceConfigured
 		if bits < lo || bits > hi {
-			w.deviate("prefix_bound", base+"/prefixLength")
+			w.deviate("prefix_bound", base+"/"+prefixLengthField)
 		}
 	}
 	if record.Invalid != "" {
@@ -97,23 +123,23 @@ func (w *walker) primary(family string, cfg map[string]any, base string, lo, hi 
 // additional builds one record per additionalHostIpSubnets entry ("addr/len" text).
 // The archive requires at least one entry when the array is present.
 func (w *walker) additional(family string, cfg map[string]any, base string) []AddressRecord {
-	raw, ok := cfg["additionalHostIpSubnets"]
+	raw, ok := cfg[additionalSubnets]
 	if !ok || raw == nil {
 		return nil
 	}
 	items, ok := raw.([]any)
 	if !ok {
-		w.deviate("type_mismatch", base+"/additionalHostIpSubnets")
+		w.deviate("type_mismatch", base+"/"+additionalSubnets)
 		return nil
 	}
 	if len(items) == 0 {
-		w.deviate("min_items", base+"/additionalHostIpSubnets")
+		w.deviate("min_items", base+"/"+additionalSubnets)
 		return nil
 	}
 	records := make([]AddressRecord, 0, len(items))
 	for i, item := range items {
 		record := AddressRecord{Family: family, Role: "additional",
-			Source: Source{addressingOperation, base + "/additionalHostIpSubnets/" + strconv.Itoa(i)}}
+			Source: Source{addressingOperation, base + "/" + additionalSubnets + "/" + strconv.Itoa(i)}}
 		text, _ := item.(string)
 		slash := strings.LastIndexByte(text, '/')
 		var addr netip.Addr
@@ -127,7 +153,7 @@ func (w *walker) additional(family string, cfg map[string]any, base string) []Ad
 		}
 		switch {
 		case slash <= 0 || err != nil || addr.Zone() != "" || bits < 0:
-			record.Invalid = "not_cidr"
+			record.Invalid = invalidCIDR
 		case !familyMatches(family, addr):
 			record.Invalid = "family_mismatch"
 		case bits > addr.BitLen():
@@ -135,7 +161,7 @@ func (w *walker) additional(family string, cfg map[string]any, base string) []Ad
 		default:
 			record.Prefix = netip.PrefixFrom(addr, bits).Masked().String()
 			record.HostAddress = addr.String()
-			record.Evidence = "configured"
+			record.Evidence = evidenceConfigured
 		}
 		if record.Invalid != "" {
 			w.deviate("invalid_prefix", record.Source.Pointer)

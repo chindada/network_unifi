@@ -21,6 +21,7 @@ type Expectation struct {
 // Console records contract violations and exposes its own fixture TLS client.
 type Console struct {
 	*httptest.Server
+
 	mu         sync.Mutex
 	requests   int
 	mismatches []string
@@ -51,7 +52,7 @@ func New(expected []Expectation, key string) *Console {
 		if expect.Body != "" {
 			content = "application/json"
 		}
-		if err != nil || string(body) != expect.Body || r.Header.Get("X-API-Key") != key ||
+		if err != nil || string(body) != expect.Body || r.Header.Get("X-Api-Key") != key ||
 			r.Header.Get("Accept") != "application/json" || r.Header.Get("Content-Type") != content ||
 			r.Header.Get("User-Agent") != "network_unifi-go" {
 			console.mismatches = append(console.mismatches, "request contract mismatch: "+id)
@@ -97,6 +98,7 @@ type Reply struct {
 // Every request is logged as "METHOD path" so tests can assert GET-only, voucher-free reads.
 type Scenario struct {
 	*httptest.Server
+
 	mu       sync.Mutex
 	routes   map[string]Reply
 	requests []string
@@ -111,7 +113,7 @@ func NewScenario(key string, routes map[string]Reply) *Scenario {
 		s.mu.Lock()
 		s.requests = append(s.requests, r.Method+" "+path)
 		s.mu.Unlock()
-		if r.Header.Get("X-API-Key") != key {
+		if r.Header.Get("X-Api-Key") != key {
 			w.WriteHeader(http.StatusUnauthorized)
 			return
 		}
@@ -128,7 +130,10 @@ func NewScenario(key string, routes map[string]Reply) *Scenario {
 		w.Header().Set("Content-Type", "application/json")
 		if !found {
 			w.WriteHeader(http.StatusNotFound)
-			_, _ = io.WriteString(w, `{"statusCode":404,"statusName":"NOT_FOUND","code":"api.not-found","message":"no fixture"}`)
+			_, _ = io.WriteString(
+				w,
+				`{"statusCode":404,"statusName":"NOT_FOUND","code":"api.not-found","message":"no fixture"}`,
+			)
 			return
 		}
 		status := reply.Status

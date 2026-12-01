@@ -23,100 +23,176 @@ const fixtureKey = "synthetic-cli-key"
 func invoke(t *testing.T, args ...string) (int, string, string) {
 	t.Helper()
 	var out, stderr bytes.Buffer
-	code := run(t.Context(), args, &out, &stderr)
+	code := runWithEnv(t.Context(), args, &out, &stderr, nil)
 	return code, out.String(), stderr.String()
 }
 
 // cliFile supplies fixture-only credentials and CA; never uses the checkout dotenv.
 func cliFile(t *testing.T, s *httptest.Server) string {
 	t.Helper()
-	for _, k := range []string{"UNIFI_CONSOLE_URL", "UNIFI_API_KEY", "UNIFI_SITE_ID", "UNIFI_CA_FILE", "UNIFI_TLS_SERVER_NAME"} {
-		t.Setenv(k, "")
-	}
 	d := t.TempDir()
 	ca := filepath.Join(d, "ca.pem")
-	if err := os.WriteFile(ca, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: s.Certificate().Raw}), 0o600); err != nil {
+	if err := os.WriteFile(
+		ca,
+		pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: s.Certificate().Raw}),
+		0o600,
+	); err != nil {
 		t.Fatal(err)
 	}
 	f := filepath.Join(d, "fixture.env")
-	if err := os.WriteFile(f, []byte("UNIFI_CONSOLE_URL="+s.URL+"\nUNIFI_CA_FILE="+ca+"\nUNIFI_API_KEY="+fixtureKey+"\n"), 0o600); err != nil {
+	if err := os.WriteFile(
+		f,
+		[]byte("UNIFI_CONSOLE_URL="+s.URL+"\nUNIFI_CA_FILE="+ca+"\nUNIFI_API_KEY="+fixtureKey+"\n"),
+		0o600,
+	); err != nil {
 		t.Fatal(err)
 	}
 	return f
 }
 
 func TestCommandContract(t *testing.T) {
+	t.Parallel()
+
 	bad := filepath.Join(t.TempDir(), "bad.env")
 	if err := os.WriteFile(bad, []byte("UNIFI_API_KEY=\"CONFIG_SENTINEL"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	code, out, diag := invoke(t, "--env-file", bad, "catalog", "--json")
+	catalogCode, out, catalogDiag := invoke(t, "--env-file", bad, "catalog", "--json")
 	var entries []json.RawMessage
-	if code != 0 || json.Unmarshal([]byte(out), &entries) != nil || len(entries) != 73 {
-		t.Fatalf("catalog code %d, entries %d, %s", code, len(entries), diag)
+	if catalogCode != 0 || json.Unmarshal([]byte(out), &entries) != nil || len(entries) != 73 {
+		t.Fatalf("catalog code %d, entries %d, %s", catalogCode, len(entries), catalogDiag)
 	}
 	for _, id := range []string{"getVouchers", "getVoucher", "createNetwork", "invented"} {
-		if code, _, diag := invoke(t, "--env-file", bad, "get", id); code != 2 || strings.Contains(diag, "parse error") {
+		if code, _, diag := invoke(
+			t,
+			"--env-file",
+			bad,
+			"get",
+			id,
+		); code != 2 ||
+			strings.Contains(diag, "parse error") {
 			t.Fatalf("refusal %s code %d: %s", id, code, diag)
 		}
 	}
-	if code, _, diag := invoke(t, "--env-file", bad, "config", "check"); code != 2 || strings.Contains(diag, "CONFIG_SENTINEL") {
+	if code, _, diag := invoke(
+		t,
+		"--env-file",
+		bad,
+		"config",
+		"check",
+	); code != 2 ||
+		strings.Contains(diag, "CONFIG_SENTINEL") {
 		t.Fatalf("config error code %d: %s", code, diag)
 	}
+}
+
+// consoleFixture creates a minimal synthetic console and the flags used to call it.
+func consoleFixture(t *testing.T) (*mockconsole.Scenario, []string) {
+	t.Helper()
+
 	mock := mockconsole.NewScenario(fixtureKey, map[string]mockconsole.Reply{
-		"GET /v1/info":            {Body: `{"applicationVersion":"11.0.104"}`},
-		"GET /v1/sites":           {Items: []string{`{"id":"` + fixtureSite + `","name":"Fixture","internalReference":"fixture"}`}},
+		"GET /v1/info": {Body: `{"applicationVersion":"11.0.104"}`},
+		"GET /v1/sites": {
+			Items: []string{`{"id":"` + fixtureSite + `","name":"Fixture","internalReference":"fixture"}`},
+		},
 		"GET /v1/pending-devices": {Items: []string{}},
 	})
 	t.Cleanup(mock.Close)
 	f := cliFile(t, mock.Server)
-	if code, out, _ := invoke(t, "config", "check", "--env-file", f); code != 0 || !strings.Contains(out, "[REDACTED]") || strings.Contains(out, fixtureKey) || len(mock.Requests()) != 0 {
+	live := []string{"--env-file", f, "--rps", "10000", "--timeout", "3s", "--max-response-bytes", "200000"}
+	return mock, live
+}
+
+// TestConsoleCommandContract verifies read-only console commands and their errors.
+func TestConsoleCommandContract(t *testing.T) {
+	t.Parallel()
+	mock, live := consoleFixture(t)
+	f := live[1]
+
+	if code, out, _ := invoke(
+		t,
+		"config",
+		"check",
+		"--env-file",
+		f,
+	); code != 0 || !strings.Contains(out, "[REDACTED]") || strings.Contains(out, fixtureKey) ||
+		len(mock.Requests()) != 0 {
 		t.Fatal("config check performed I/O or failed to redact")
 	}
-	live := []string{"--env-file", f, "--rps", "10000", "--timeout", "3s", "--max-response-bytes", "200000"}
-	if code, out, diag := invoke(t, append(live, "info")...); code != 0 || !strings.Contains(out, `"versionMatch":"exact"`) {
+	if code, out, diag := invoke(
+		t,
+		append(live, "info")...); code != 0 ||
+		!strings.Contains(out, `"versionMatch":"exact"`) {
 		t.Fatalf("info %d %s %s", code, out, diag)
 	}
 	if code, out, diag := invoke(t, append(live, "sites")...); code != 0 || !strings.Contains(out, fixtureSite) {
 		t.Fatalf("sites %d %s %s", code, out, diag)
 	}
-	if code, _, diag := invoke(t, append(live, "get", "getAclRule", "--path", "aclRuleId="+fixtureSite)...); code != 2 || !strings.Contains(diag, fixtureSite) || !strings.Contains(diag, "Fixture") {
+	if code, _, diag := invoke(
+		t,
+		append(
+			live,
+			"get",
+			"getAclRule",
+			"--path",
+			"aclRuleId="+fixtureSite,
+		)...); code != 2 || !strings.Contains(diag, fixtureSite) ||
+		!strings.Contains(diag, "Fixture") {
 		t.Fatalf("missing site %d: %s", code, diag)
 	}
 	if code, _, _ := invoke(t, append(live, "get", "getDpiApplications")...); code != 1 {
 		t.Fatalf("API error exit=%d", code)
 	}
+}
+
+// TestBaselineCommandContract checks private snapshot creation and offline evaluation.
+func TestBaselineCommandContract(t *testing.T) {
+	t.Parallel()
+	mock, live := consoleFixture(t)
+	// An unreadable env path proves topology doesn't consult dotenv.
+	bad := filepath.Join(t.TempDir(), "missing.env")
+
 	p := filepath.Join(t.TempDir(), "private", "baseline.json")
-	if code, _, diag := invoke(t, append(live, "baseline", "--site", absentSite, "--out", p, "--reference-data")...); code != 3 {
+	if code, _, diag := invoke(
+		t,
+		append(live, "baseline", "--site", absentSite, "--out", p, "--reference-data")...); code != 3 {
 		t.Fatalf("baseline exit=%d: %s", code, diag)
 	}
 	raw, err := os.ReadFile(p)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(string(raw), fixtureSite) || !strings.Contains(string(raw), absentSite) || strings.Contains(string(raw), fixtureKey) {
+	if !strings.Contains(string(raw), fixtureSite) || !strings.Contains(string(raw), absentSite) ||
+		strings.Contains(string(raw), fixtureKey) {
 		t.Fatal("baseline content mismatch")
 	}
 	for path, mode := range map[string]os.FileMode{p: 0o600, filepath.Dir(p): 0o700} {
-		info, err := os.Stat(path)
-		if err != nil || info.Mode().Perm() != mode {
+		info, statErr := os.Stat(path)
+		if statErr != nil || info.Mode().Perm() != mode {
 			t.Fatalf("private permissions for %s", path)
 		}
 	}
 	count := len(mock.Requests())
 	top := []string{"--env-file", bad, "topology", "--from", p, "--json"}
-	if code, out, diag := invoke(t, top...); code != 0 || !strings.Contains(out, "not_ready") || len(mock.Requests()) != count {
+	if code, out, diag := invoke(
+		t,
+		top...); code != 0 || !strings.Contains(out, "not_ready") ||
+		len(mock.Requests()) != count {
 		t.Fatalf("topology exit=%d: %s", code, diag)
 	}
 	if code, _, _ := invoke(t, append(top, "--accept-version", "11.0.104")...); code != 2 {
 		t.Fatal("incomplete waiver accepted")
 	}
-	if code, _, _ := invoke(t, append(top, "--accept-version", "11.0.105", "--decision-note", "synthetic note")...); code != 2 {
+	if code, _, _ := invoke(
+		t,
+		append(top, "--accept-version", "11.0.105", "--decision-note", "synthetic note")...); code != 2 {
 		t.Fatal("incorrect version waiver accepted")
 	}
 }
 
 func TestCLIOutputRedaction(t *testing.T) {
+	t.Parallel()
+
 	const wifi = `{"type":"STANDARD","id":"` + fixtureSite + `","name":"wifi","securityConfiguration":{"type":"WPA2_PERSONAL","passphrase":"PASS_SENTINEL"},"wifiCredentialBlob":"UNKNOWN_SENTINEL"}`
 	mock := mockconsole.NewScenario(fixtureKey, map[string]mockconsole.Reply{
 		"GET /v1/sites/" + fixtureSite + "/wifi/broadcasts/" + fixtureSite: {Body: wifi},
@@ -141,7 +217,8 @@ func TestCLIOutputRedaction(t *testing.T) {
 			args = append(args, "--path", tc.key+"="+fixtureSite)
 		}
 		code, out, diag := invoke(t, append(args, tc.extra...)...)
-		if code != 0 || !json.Valid([]byte(out)) || strings.Contains(out+diag, "SENTINEL") || strings.Contains(out+diag, fixtureKey) {
+		if code != 0 || !json.Valid([]byte(out)) || strings.Contains(out+diag, "SENTINEL") ||
+			strings.Contains(out+diag, fixtureKey) {
 			t.Fatalf("%s output was not safe, code=%d", tc.id, code)
 		}
 		if tc.id == "getAclRule" || tc.id == "getConnectedClientDetails" {
@@ -155,6 +232,12 @@ func TestCLIOutputRedaction(t *testing.T) {
 			t.Fatalf("%s (flags %v) projection evidence: %s", tc.id, tc.extra, out)
 		}
 	}
+}
+
+// TestCLIDiagnosticRedaction verifies server-controlled strings stay out of diagnostics.
+func TestCLIDiagnosticRedaction(t *testing.T) {
+	t.Parallel()
+
 	for _, tc := range []struct {
 		header, value string
 		status        int
@@ -166,14 +249,17 @@ func TestCLIOutputRedaction(t *testing.T) {
 		{"Content-Type", "application/json", 400, "api_status"},
 	} {
 		t.Run(tc.class, func(t *testing.T) {
-			s := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			t.Parallel()
+
+			s := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 				w.Header().Set(tc.header, tc.value)
 				w.WriteHeader(tc.status)
 				_, _ = io.WriteString(w, `{"message":"SERVER_SENTINEL `+fixtureKey+`","requestPath":"/`+fixtureKey+`"}`)
 			}))
 			t.Cleanup(s.Close)
 			code, out, diag := invoke(t, "--env-file", cliFile(t, s), "get", "getInfo")
-			if code != 1 || !strings.Contains(diag, tc.class) || strings.Contains(out+diag, "SENTINEL") || strings.Contains(out+diag, fixtureKey) {
+			if code != 1 || !strings.Contains(diag, tc.class) || strings.Contains(out+diag, "SENTINEL") ||
+				strings.Contains(out+diag, fixtureKey) {
 				t.Fatalf("unsafe or missing %s diagnostic", tc.class)
 			}
 		})
@@ -181,11 +267,23 @@ func TestCLIOutputRedaction(t *testing.T) {
 }
 
 func TestRepoHygiene(t *testing.T) {
+	t.Parallel()
+
 	data, err := os.ReadFile("../../.gitignore")
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := []string{"/.env", "/docs/superpowers/plans/", "/.env.*", "!/.env.example", "/private/", "*.har", "/captures/"}
+	want := []string{
+		"/.env",
+		"/docs/superpowers/plans/",
+		"/.env.*",
+		"!/.env.example",
+		"/private/",
+		"*.har",
+		"/captures/",
+		"/.bin/",
+		"/.zed/",
+	}
 	if got := strings.Fields(string(data)); !reflect.DeepEqual(got, want) {
 		t.Fatalf("unexpected ignore rules %v", got)
 	}
@@ -194,7 +292,7 @@ func TestRepoHygiene(t *testing.T) {
 		t.Fatal(err)
 	}
 	var keys []string
-	for _, line := range strings.Split(string(data), "\n") {
+	for line := range strings.SplitSeq(string(data), "\n") {
 		if line == "" || strings.HasPrefix(line, "#") {
 			continue
 		}
@@ -204,13 +302,18 @@ func TestRepoHygiene(t *testing.T) {
 		}
 		keys = append(keys, key)
 	}
-	if !reflect.DeepEqual(keys, []string{"UNIFI_CONSOLE_URL", "UNIFI_API_KEY", "UNIFI_SITE_ID", "UNIFI_CA_FILE", "UNIFI_TLS_SERVER_NAME"}) ||
+	if !reflect.DeepEqual(
+		keys,
+		[]string{"UNIFI_CONSOLE_URL", "UNIFI_API_KEY", "UNIFI_SITE_ID", "UNIFI_CA_FILE", "UNIFI_TLS_SERVER_NAME"},
+	) ||
 		!strings.Contains(string(data), "single-quote") {
 		t.Fatal("example keys or guidance differ")
 	}
 }
 
 func TestSnapshotRedactsJSONEscapedKey(t *testing.T) {
+	t.Parallel()
+
 	const key = `synthetic"quoted-key`
 	siteBody, err := json.Marshal(map[string]string{"id": fixtureSite, "name": key, "internalReference": "fixture"})
 	if err != nil {
@@ -228,13 +331,14 @@ func TestSnapshotRedactsJSONEscapedKey(t *testing.T) {
 		t.Fatal(err)
 	}
 	data = bytes.ReplaceAll(data, []byte("UNIFI_API_KEY="+fixtureKey), []byte("UNIFI_API_KEY='"+key+"'"))
-	if err := os.WriteFile(f, data, 0o600); err != nil {
-		t.Fatal(err)
+	if writeErr := os.WriteFile(f, data, 0o600); writeErr != nil {
+		t.Fatal(writeErr)
 	}
 	out := filepath.Join(t.TempDir(), "baseline", "snapshot.json")
 	code, _, _ := invoke(t, "--env-file", f, "baseline", "--site", absentSite, "--out", out)
 	data, err = os.ReadFile(out)
-	if err != nil || code != 3 || !json.Valid(data) || bytes.Contains(data, []byte("quoted-key")) || !bytes.Contains(data, []byte("[REDACTED]")) {
+	if err != nil || code != 3 || !json.Valid(data) || bytes.Contains(data, []byte("quoted-key")) ||
+		!bytes.Contains(data, []byte("[REDACTED]")) {
 		t.Fatalf("unsafe snapshot output or incorrect status %d: %v", code, err)
 	}
 }

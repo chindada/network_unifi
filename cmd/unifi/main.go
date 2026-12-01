@@ -21,10 +21,13 @@ import (
 )
 
 const (
-	success    = 0
-	failure    = 1
-	usage      = 2
-	incomplete = 3
+	success         = 0
+	failure         = 1
+	usage           = 2
+	incomplete      = 3
+	defaultTimeout  = 30 * time.Second
+	defaultMaxBytes = 16 << 20
+	defaultRPS      = 5
 )
 
 func main() {
@@ -36,6 +39,7 @@ func main() {
 
 // settings binds global flags before the command or alongside command flags.
 type settings struct {
+	environ  []string
 	envFile  string
 	timeout  time.Duration
 	maxBytes int64
@@ -85,11 +89,16 @@ func (o output) write(value any, pretty bool) int {
 	return success
 }
 
-// run dispatches local commands before constructing a client, keeping catalog and topology
-// independent of dotenv. The return values follow the documented four exit statuses.
+// run uses the process environment for production invocations.
 func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
+	return runWithEnv(ctx, args, stdout, stderr, os.Environ())
+}
+
+// runWithEnv dispatches offline commands independently of configuration and
+// gives config-reading commands the supplied environment overlay.
+func runWithEnv(ctx context.Context, args []string, stdout, stderr io.Writer, environ []string) int {
 	o := output{stdout: stdout, stderr: stderr}
-	s := settings{timeout: 30 * time.Second, maxBytes: 16 << 20, rps: 5}
+	s := settings{environ: environ, timeout: defaultTimeout, maxBytes: defaultMaxBytes, rps: defaultRPS}
 	global := s.flags("unifi")
 	if err := global.Parse(args); err != nil {
 		return o.fail(usage, "usage: unifi [global flags] <catalog|config|info|sites|get|baseline|topology>")
@@ -99,7 +108,6 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		return o.fail(usage, "a command is required")
 	}
 	command, args := args[0], args[1:]
-
 	switch command {
 	case "catalog":
 		fs := s.flags(command)
@@ -115,52 +123,60 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	case "baseline":
 		return runBaseline(ctx, s, args, o)
 	case "config":
-		if len(args) == 0 || args[0] != "check" {
-			return o.fail(usage, "usage: unifi config check")
-		}
-		fs := s.flags(command)
-		if fs.Parse(args[1:]) != nil || fs.NArg() != 0 {
-			return o.fail(usage, "usage: unifi config check")
-		}
-		cfg, err := unifi.LoadConfig(s.envFile, os.Environ())
-		if err != nil {
-			return o.fail(usage, err.Error())
-		}
-		o.scrub = cfg.Scrub
-		return o.write(cfg, true)
+		return runConfigCheck(s, args, o)
 	case "info", "sites":
-		fs := s.flags(command)
-		if fs.Parse(args) != nil || fs.NArg() != 0 {
-			return o.fail(usage, "unexpected command arguments")
-		}
-		cfg, c, err := s.client()
-		if err != nil {
-			return o.fail(usage, err.Error())
-		}
-		o.scrub = cfg.Scrub
-		if command == "info" {
-			info, err := c.Info(ctx)
-			if err != nil {
-				return o.fail(failure, err.Error())
-			}
-			if info.VersionMatch != "exact" {
-				fmt.Fprintln(o.stderr, "application version differs from the pinned reference")
-			}
-			return o.write(info, false)
-		}
-		sites, err := listSites(ctx, c)
-		if err != nil {
-			return o.fail(failure, err.Error())
-		}
-		return o.write(sites, false)
+		return runInfoOrSites(ctx, s, command, args, o)
 	default:
 		return o.fail(usage, "unknown command")
 	}
 }
 
+func runConfigCheck(s settings, args []string, o output) int {
+	if len(args) == 0 || args[0] != "check" {
+		return o.fail(usage, "usage: unifi config check")
+	}
+	fs := s.flags("config")
+	if fs.Parse(args[1:]) != nil || fs.NArg() != 0 {
+		return o.fail(usage, "usage: unifi config check")
+	}
+	cfg, err := unifi.LoadConfig(s.envFile, s.environ)
+	if err != nil {
+		return o.fail(usage, err.Error())
+	}
+	o.scrub = cfg.Scrub
+	return o.write(cfg, true)
+}
+
+func runInfoOrSites(ctx context.Context, s settings, command string, args []string, o output) int {
+	fs := s.flags(command)
+	if fs.Parse(args) != nil || fs.NArg() != 0 {
+		return o.fail(usage, "unexpected command arguments")
+	}
+	cfg, c, err := s.client()
+	if err != nil {
+		return o.fail(usage, err.Error())
+	}
+	o.scrub = cfg.Scrub
+	if command == "info" {
+		info, infoErr := c.Info(ctx)
+		if infoErr != nil {
+			return o.fail(failure, infoErr.Error())
+		}
+		if info.VersionMatch != "exact" {
+			fmt.Fprintln(o.stderr, "application version differs from the pinned reference")
+		}
+		return o.write(info, false)
+	}
+	sites, err := listSites(ctx, c)
+	if err != nil {
+		return o.fail(failure, err.Error())
+	}
+	return o.write(sites, false)
+}
+
 // client loads configuration and validates network settings without sending a request.
-func (s settings) client() (unifi.Config, *unifi.Client, error) {
-	cfg, err := unifi.LoadConfig(s.envFile, os.Environ())
+func (s *settings) client() (unifi.Config, *unifi.Client, error) {
+	cfg, err := unifi.LoadConfig(s.envFile, s.environ)
 	if err != nil {
 		return unifi.Config{}, nil, err
 	}
@@ -210,7 +226,11 @@ func runBaseline(ctx context.Context, s settings, args []string, o output) int {
 		*site = cfg.SiteID
 	}
 	snapshot, err := baseline.Collect(ctx, c, baseline.CollectOptions{
-		SiteID: *site, ReferenceData: *refs, ConsoleOrigin: cfg.ConsoleURL, ToolVersion: "0.1.0", Now: func() time.Time { return now },
+		SiteID:        *site,
+		ReferenceData: *refs,
+		ConsoleOrigin: cfg.ConsoleURL,
+		ToolVersion:   "0.1.0",
+		Now:           func() time.Time { return now },
 	})
 	if err != nil {
 		return o.fail(failure, err.Error())
@@ -277,6 +297,7 @@ func topology(s settings, args []string, o output) int {
 	}
 	return o.write(struct {
 		baseline.Readiness
+
 		Relationships []baseline.Relationship `json:"relationships"`
 		Observations  []baseline.Observation  `json:"observations"`
 		Sites         []siteGraph             `json:"sites"`

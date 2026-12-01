@@ -28,23 +28,9 @@ func LoadConfig(envFile string, environ []string) (Config, error) {
 	if implicit {
 		envFile = "./.env"
 	}
-	values := make(map[string]string)
-	var warnings []string
-	info, err := os.Stat(envFile)
-	if err == nil {
-		values, err = godotenv.Read(envFile)
-		if err != nil {
-			var pathError *os.PathError
-			if errors.As(err, &pathError) {
-				return Config{}, &Error{Kind: ConfigInvalid, Message: "env file " + envFile + ": read error"}
-			}
-			return Config{}, &Error{Kind: ConfigInvalid, Message: "env file " + envFile + ": parse error"}
-		}
-		if info.Mode().Perm()&0o077 != 0 {
-			warnings = append(warnings, "env file allows group or world access")
-		}
-	} else if !implicit || !errors.Is(err, os.ErrNotExist) {
-		return Config{}, &Error{Kind: ConfigInvalid, Message: "env file " + envFile + ": read error"}
+	values, warnings, err := readEnv(envFile, implicit)
+	if err != nil {
+		return Config{}, err
 	}
 	for _, entry := range environ {
 		key, value, ok := strings.Cut(entry, "=")
@@ -64,11 +50,35 @@ func LoadConfig(envFile string, environ []string) (Config, error) {
 	if err != nil {
 		return Config{}, err
 	}
-	if _, err := trustRoots(cfg.CAFile); err != nil {
-		return Config{}, err
+	if _, rootErr := trustRoots(cfg.CAFile); rootErr != nil {
+		return Config{}, rootErr
 	}
 	cfg.ConsoleURL = origin.Scheme + "://" + origin.Host
 	return cfg, nil
+}
+
+// readEnv reports file failures without retaining raw dotenv content or parser errors.
+func readEnv(path string, optional bool) (map[string]string, []string, error) {
+	readError := &Error{Kind: ConfigInvalid, Message: "env file " + path + ": read error"}
+	info, err := os.Stat(path)
+	if err != nil {
+		if optional && errors.Is(err, os.ErrNotExist) {
+			return make(map[string]string), nil, nil
+		}
+		return nil, nil, readError
+	}
+	values, err := godotenv.Read(path)
+	if err != nil {
+		if _, ok := errors.AsType[*os.PathError](err); ok {
+			return nil, nil, readError
+		}
+		return nil, nil, &Error{Kind: ConfigInvalid, Message: "env file " + path + ": parse error"}
+	}
+	var warnings []string
+	if info.Mode().Perm()&0o077 != 0 {
+		warnings = append(warnings, "env file allows group or world access")
+	}
+	return values, warnings, nil
 }
 
 // validate checks configuration supplied by either dotenv or a programmatic caller.
@@ -80,8 +90,8 @@ func (cfg Config) validate() (*url.URL, error) {
 		return nil, invalidConfig("UNIFI_CONSOLE_URL")
 	}
 	if port := origin.Port(); port != "" {
-		n, err := strconv.ParseUint(port, 10, 16)
-		if err != nil || n == 0 {
+		n, portErr := strconv.ParseUint(port, 10, 16)
+		if portErr != nil || n == 0 {
 			return nil, invalidConfig("UNIFI_CONSOLE_URL")
 		}
 	}
@@ -97,20 +107,23 @@ func (cfg Config) validate() (*url.URL, error) {
 	return origin, nil
 }
 
-// trustRoots returns nil for system trust or an exclusive pool built from a PEM file.
-func trustRoots(path string) (*x509.CertPool, error) {
+// trustConfig leaves the transport on system roots when its pool is nil.
+type trustConfig struct{ pool *x509.CertPool }
+
+// trustRoots loads an exclusive PEM pool when configured.
+func trustRoots(path string) (trustConfig, error) {
 	if path == "" {
-		return nil, nil
+		return trustConfig{}, nil
 	}
 	data, err := os.ReadFile(path)
 	if err != nil {
-		return nil, invalidConfig("UNIFI_CA_FILE")
+		return trustConfig{}, invalidConfig("UNIFI_CA_FILE")
 	}
 	roots := x509.NewCertPool()
 	if !roots.AppendCertsFromPEM(data) {
-		return nil, invalidConfig("UNIFI_CA_FILE")
+		return trustConfig{}, invalidConfig("UNIFI_CA_FILE")
 	}
-	return roots, nil
+	return trustConfig{pool: roots}, nil
 }
 
 // invalidConfig names the rejected variable without embedding a supplied value.
@@ -120,17 +133,24 @@ func invalidConfig(name string) *Error {
 
 // validUUID checks the canonical hex and hyphen form used for site and resource IDs.
 func validUUID(value string) bool {
-	if len(value) != 36 {
+	const (
+		uuidLength      = 36
+		firstSeparator  = 8
+		secondSeparator = 13
+		thirdSeparator  = 18
+		lastSeparator   = 23
+	)
+	if len(value) != uuidLength {
 		return false
 	}
 	for i, ch := range []byte(value) {
 		switch i {
-		case 8, 13, 18, 23:
+		case firstSeparator, secondSeparator, thirdSeparator, lastSeparator:
 			if ch != '-' {
 				return false
 			}
 		default:
-			if !(ch >= '0' && ch <= '9' || ch >= 'a' && ch <= 'f' || ch >= 'A' && ch <= 'F') {
+			if (ch < '0' || ch > '9') && (ch < 'a' || ch > 'f') && (ch < 'A' || ch > 'F') {
 				return false
 			}
 		}
@@ -143,12 +163,12 @@ func validDNSName(name string) bool {
 	if len(name) > 253 || net.ParseIP(name) != nil {
 		return false
 	}
-	for _, label := range strings.Split(name, ".") {
+	for label := range strings.SplitSeq(name, ".") {
 		if len(label) == 0 || len(label) > 63 || label[0] == '-' || label[len(label)-1] == '-' {
 			return false
 		}
 		for _, ch := range label {
-			if !(ch >= 'a' && ch <= 'z' || ch >= 'A' && ch <= 'Z' || ch >= '0' && ch <= '9' || ch == '-') {
+			if (ch < 'a' || ch > 'z') && (ch < 'A' || ch > 'Z') && (ch < '0' || ch > '9') && ch != '-' {
 				return false
 			}
 		}

@@ -8,37 +8,65 @@ import (
 	"github.com/chindada/network_unifi/unifi/inventory"
 )
 
-// adapterOperations is the spec Section 9 list of the 30 typed baseline GET operations.
-var adapterOperations = []string{
-	"getInfo", "getSiteOverviewPage", "getNetworksOverviewPage", "getNetworkDetails",
-	"getNetworkReferences", "getWansOverviewPage", "getAdoptedDeviceOverviewPage",
-	"getAdoptedDeviceDetails", "getAdoptedDeviceLatestStatistics", "getPendingDevicePage",
-	"getConnectedClientOverviewPage", "getWifiBroadcastPage", "getWifiBroadcastDetails",
-	"getFirewallZones", "getFirewallPolicies", "getFirewallPolicyOrdering", "getAclRulePage",
-	"getAclRuleOrdering", "getDnsPolicyPage", "getTrafficMatchingLists", "getSwitchStackPage",
-	"getSwitchStack", "getMcLagDomainPage", "getMcLagDomain", "getLagPage", "getLag",
-	"getVpnServerPage", "getSiteToSiteVpnTunnelPage", "getRadiusProfileOverviewPage", "getDeviceTagPage",
+// AdapterOperations lists the typed baseline operations that Read accepts (spec Section 9).
+func AdapterOperations() []string {
+	return []string{
+		catalog.GetInfo,
+		catalog.GetSiteOverviewPage,
+		catalog.GetNetworksOverviewPage,
+		catalog.GetNetworkDetails,
+		catalog.GetNetworkReferences,
+		catalog.GetWansOverviewPage,
+		catalog.GetAdoptedDeviceOverviewPage,
+		catalog.GetAdoptedDeviceDetails,
+		catalog.GetAdoptedDeviceLatestStatistics,
+		catalog.GetPendingDevicePage,
+		catalog.GetConnectedClientOverviewPage,
+		catalog.GetWifiBroadcastPage,
+		catalog.GetWifiBroadcastDetails,
+		catalog.GetFirewallZones,
+		catalog.GetFirewallPolicies,
+		catalog.GetFirewallPolicyOrdering,
+		catalog.GetAclRulePage,
+		catalog.GetAclRuleOrdering,
+		catalog.GetDnsPolicyPage,
+		catalog.GetTrafficMatchingLists,
+		catalog.GetSwitchStackPage,
+		catalog.GetSwitchStack,
+		catalog.GetMcLagDomainPage,
+		catalog.GetMcLagDomain,
+		catalog.GetLagPage,
+		catalog.GetLag,
+		catalog.GetVpnServerPage,
+		catalog.GetSiteToSiteVpnTunnelPage,
+		catalog.GetRadiusProfileOverviewPage,
+		catalog.GetDeviceTagPage,
+	}
 }
 
-// requestKeys derive the stable key of single-object reads from the request, because
-// their response bodies carry no key (spec Section 13.1: statistics, references, ordering).
-var requestKeys = map[string]func(CallInput) string{
-	"getNetworkDetails":                func(in CallInput) string { return in.Path["networkId"] },
-	"getNetworkReferences":             func(in CallInput) string { return in.Path["networkId"] },
-	"getAdoptedDeviceDetails":          func(in CallInput) string { return in.Path["deviceId"] },
-	"getAdoptedDeviceLatestStatistics": func(in CallInput) string { return in.Path["deviceId"] },
-	"getWifiBroadcastDetails":          func(in CallInput) string { return in.Path["wifiBroadcastId"] },
-	"getSwitchStack":                   func(in CallInput) string { return in.Path["switchStackId"] },
-	"getMcLagDomain":                   func(in CallInput) string { return in.Path["mcLagDomainId"] },
-	"getLag":                           func(in CallInput) string { return in.Path["lagId"] },
-	"getAclRuleOrdering":               func(in CallInput) string { return in.Path["siteId"] },
-	"getFirewallPolicyOrdering": func(in CallInput) string {
+// requestKey derives the stable key of a single-object read when it is request-scoped.
+func requestKey(id string, in CallInput) string {
+	switch id {
+	case catalog.GetNetworkDetails, catalog.GetNetworkReferences:
+		return in.Path["networkId"]
+	case catalog.GetAdoptedDeviceDetails, catalog.GetAdoptedDeviceLatestStatistics:
+		return in.Path["deviceId"]
+	case catalog.GetWifiBroadcastDetails:
+		return in.Path["wifiBroadcastId"]
+	case catalog.GetSwitchStack:
+		return in.Path["switchStackId"]
+	case catalog.GetMcLagDomain:
+		return in.Path["mcLagDomainId"]
+	case catalog.GetLag:
+		return in.Path["lagId"]
+	case catalog.GetAclRuleOrdering:
+		return in.Path["siteId"]
+	case catalog.GetFirewallPolicyOrdering:
 		return in.Query.Get("sourceFirewallZoneId") + "," + in.Query.Get("destinationFirewallZoneId")
-	},
+	default:
+		return ""
+	}
 }
-
-// AdapterOperations lists the typed baseline operations that Read accepts.
-func AdapterOperations() []string { return slices.Clone(adapterOperations) }
 
 // Collection is the typed result of Read: keyed projections plus fixed paging warnings.
 // Items keep raw bytes in memory only (inventory.Item.Raw); JSON shows projections.
@@ -61,7 +89,7 @@ func (c *Client) Read(ctx context.Context, id string, in CallInput) (Collection,
 		return Collection{OperationID: id}, &Error{Kind: UnknownOperation}
 	}
 	col := Collection{OperationID: id}
-	if !slices.Contains(adapterOperations, id) {
+	if !slices.Contains(AdapterOperations(), id) {
 		e := c.operationError(InvalidParameter, op)
 		e.Message = "not a typed adapter operation"
 		return col, e
@@ -80,8 +108,8 @@ func (c *Client) Read(ctx context.Context, id string, in CallInput) (Collection,
 			col.Requests++
 			col.Warnings = append(col.Warnings, page.Warnings...)
 			for i, raw := range page.Items {
-				projection, _, err := inventory.Project(spec.Schema, raw)
-				if err != nil {
+				projection, _, projectErr := inventory.Project(spec.Schema, raw)
+				if projectErr != nil {
 					return col, decodeErr()
 				}
 				col.Items = append(col.Items, inventory.NewItem(page.Keys[i], projection, raw))
@@ -100,10 +128,7 @@ func (c *Client) Read(ctx context.Context, id string, in CallInput) (Collection,
 	if err != nil || !ok {
 		return col, decodeErr()
 	}
-	key := ""
-	if derive, ok := requestKeys[id]; ok {
-		key = derive(in)
-	}
+	key := requestKey(id, in)
 	col.Items = []inventory.Item{inventory.NewItem(key, projection, body)}
 	return col, nil
 }

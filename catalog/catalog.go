@@ -1,8 +1,8 @@
-// Package catalog describes the operations in the pinned UniFi Network reference.
 package catalog
 
 import "slices"
 
+// Generate the operation catalog from the pinned UniFi Network reference.
 //go:generate go run ../internal/catalog-gen -spec ../docs/unifi-network-api/v11.0.104/openapi.json -out operations_gen.go
 
 // ParamKind describes how the request builder validates and encodes a parameter.
@@ -78,14 +78,16 @@ func Lookup(id string) (Operation, bool) {
 }
 
 // ptr gives generated optional values a distinct address.
-func ptr[T any](value T) *T { return &value }
+//
+//go:fix inline
+func ptr[T any](value T) *T { return new(value) }
 
 // copyValue preserves absence when copying an optional value.
 func copyValue[T any](value *T) *T {
 	if value == nil {
 		return nil
 	}
-	return ptr(*value)
+	return new(*value)
 }
 
 // copyOperation keeps edits by SDK consumers out of the pinned catalog.

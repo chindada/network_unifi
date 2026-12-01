@@ -1,4 +1,4 @@
-package unifi
+package unifi_test
 
 import (
 	"context"
@@ -12,11 +12,16 @@ import (
 // TestClientFormattingHidesCredential covers repair item 2: value and pointer formatting,
 // including while requests run concurrently, never print the configured key.
 func TestClientFormattingHidesCredential(t *testing.T) {
-	c, _, _ := pageServer(t, func(int, int, url.Values) (int, string) { return 200, `{"applicationVersion":"11.0.104"}` })
+	t.Parallel()
+
+	c, _, _ := pageServer(
+		t,
+		func(int, int, url.Values) (int, string) { return 200, `{"applicationVersion":"11.0.104"}` },
+	)
 	value := *c
 	outputs := []string{
 		fmt.Sprintf("%v", value), fmt.Sprintf("%+v", value), fmt.Sprintf("%#v", value),
-		fmt.Sprintf("%v", c), fmt.Sprintf("%+v", c), fmt.Sprintf("%#v", c), fmt.Sprintf("%s", c), fmt.Sprintf("%q", c),
+		fmt.Sprintf("%v", c), fmt.Sprintf("%+v", c), fmt.Sprintf("%#v", c), c.String(), fmt.Sprintf("%q", c),
 	}
 	var wg sync.WaitGroup
 	var mu sync.Mutex

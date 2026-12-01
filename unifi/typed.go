@@ -83,12 +83,25 @@ func (c *Client) Devices(ctx context.Context, siteID string) ([]inventory.Adopte
 
 // DeviceDetails reads one adopted device (getAdoptedDeviceDetails).
 func (c *Client) DeviceDetails(ctx context.Context, siteID, deviceID string) (inventory.AdoptedDeviceDetails, error) {
-	return readOne[inventory.AdoptedDeviceDetails](ctx, c, "getAdoptedDeviceDetails", site(siteID, "deviceId", deviceID))
+	return readOne[inventory.AdoptedDeviceDetails](
+		ctx,
+		c,
+		"getAdoptedDeviceDetails",
+		site(siteID, "deviceId", deviceID),
+	)
 }
 
 // DeviceLatestStatistics reads a device's latest statistics (getAdoptedDeviceLatestStatistics).
-func (c *Client) DeviceLatestStatistics(ctx context.Context, siteID, deviceID string) (inventory.LatestStatisticsForADevice, error) {
-	return readOne[inventory.LatestStatisticsForADevice](ctx, c, "getAdoptedDeviceLatestStatistics", site(siteID, "deviceId", deviceID))
+func (c *Client) DeviceLatestStatistics(
+	ctx context.Context,
+	siteID, deviceID string,
+) (inventory.LatestStatisticsForADevice, error) {
+	return readOne[inventory.LatestStatisticsForADevice](
+		ctx,
+		c,
+		"getAdoptedDeviceLatestStatistics",
+		site(siteID, "deviceId", deviceID),
+	)
 }
 
 // PendingDevices lists devices pending adoption across sites (getPendingDevicePage).
@@ -107,8 +120,16 @@ func (c *Client) WifiBroadcasts(ctx context.Context, siteID string) ([]inventory
 }
 
 // WifiBroadcastDetails reads one Wi-Fi broadcast; passphrases are redaction markers (getWifiBroadcastDetails).
-func (c *Client) WifiBroadcastDetails(ctx context.Context, siteID, wifiBroadcastID string) (inventory.WifiBroadcastDetails, error) {
-	return readOne[inventory.WifiBroadcastDetails](ctx, c, "getWifiBroadcastDetails", site(siteID, "wifiBroadcastId", wifiBroadcastID))
+func (c *Client) WifiBroadcastDetails(
+	ctx context.Context,
+	siteID, wifiBroadcastID string,
+) (inventory.WifiBroadcastDetails, error) {
+	return readOne[inventory.WifiBroadcastDetails](
+		ctx,
+		c,
+		"getWifiBroadcastDetails",
+		site(siteID, "wifiBroadcastId", wifiBroadcastID),
+	)
 }
 
 // FirewallZones lists firewall zones (getFirewallZones).
@@ -122,7 +143,10 @@ func (c *Client) FirewallPolicies(ctx context.Context, siteID string) ([]invento
 }
 
 // FirewallPolicyOrdering reads the ordering for one zone pair (getFirewallPolicyOrdering).
-func (c *Client) FirewallPolicyOrdering(ctx context.Context, siteID, sourceZoneID, destinationZoneID string) (inventory.IntegrationFirewallPolicyOrderingDto, error) {
+func (c *Client) FirewallPolicyOrdering(
+	ctx context.Context,
+	siteID, sourceZoneID, destinationZoneID string,
+) (inventory.IntegrationFirewallPolicyOrderingDto, error) {
 	in := site(siteID)
 	in.Query = url.Values{"sourceFirewallZoneId": {sourceZoneID}, "destinationFirewallZoneId": {destinationZoneID}}
 	return readOne[inventory.IntegrationFirewallPolicyOrderingDto](ctx, c, "getFirewallPolicyOrdering", in)
@@ -154,8 +178,16 @@ func (c *Client) SwitchStacks(ctx context.Context, siteID string) ([]inventory.I
 }
 
 // SwitchStack reads one switch stack (getSwitchStack).
-func (c *Client) SwitchStack(ctx context.Context, siteID, switchStackID string) (inventory.IntegrationSwitchStackDto, error) {
-	return readOne[inventory.IntegrationSwitchStackDto](ctx, c, "getSwitchStack", site(siteID, "switchStackId", switchStackID))
+func (c *Client) SwitchStack(
+	ctx context.Context,
+	siteID, switchStackID string,
+) (inventory.IntegrationSwitchStackDto, error) {
+	return readOne[inventory.IntegrationSwitchStackDto](
+		ctx,
+		c,
+		"getSwitchStack",
+		site(siteID, "switchStackId", switchStackID),
+	)
 }
 
 // MCLagDomains lists MC-LAG domains (getMcLagDomainPage).
@@ -164,8 +196,16 @@ func (c *Client) MCLagDomains(ctx context.Context, siteID string) ([]inventory.I
 }
 
 // MCLagDomain reads one MC-LAG domain (getMcLagDomain).
-func (c *Client) MCLagDomain(ctx context.Context, siteID, mcLagDomainID string) (inventory.IntegrationMcLagDomainDto, error) {
-	return readOne[inventory.IntegrationMcLagDomainDto](ctx, c, "getMcLagDomain", site(siteID, "mcLagDomainId", mcLagDomainID))
+func (c *Client) MCLagDomain(
+	ctx context.Context,
+	siteID, mcLagDomainID string,
+) (inventory.IntegrationMcLagDomainDto, error) {
+	return readOne[inventory.IntegrationMcLagDomainDto](
+		ctx,
+		c,
+		"getMcLagDomain",
+		site(siteID, "mcLagDomainId", mcLagDomainID),
+	)
 }
 
 // LAGs lists LAGs as the "LAG details" union (getLagPage).
@@ -184,7 +224,10 @@ func (c *Client) VPNServers(ctx context.Context, siteID string) ([]inventory.VPN
 }
 
 // SiteToSiteVPNTunnels lists site-to-site VPN tunnels (getSiteToSiteVpnTunnelPage).
-func (c *Client) SiteToSiteVPNTunnels(ctx context.Context, siteID string) ([]inventory.SiteToSiteVPNTunnelOverview, error) {
+func (c *Client) SiteToSiteVPNTunnels(
+	ctx context.Context,
+	siteID string,
+) ([]inventory.SiteToSiteVPNTunnelOverview, error) {
 	return readTyped[inventory.SiteToSiteVPNTunnelOverview](ctx, c, "getSiteToSiteVpnTunnelPage", site(siteID))
 }
 

@@ -5,3 +5,5 @@
 /private/
 *.har
 /captures/
+/.bin/
+/.zed/
