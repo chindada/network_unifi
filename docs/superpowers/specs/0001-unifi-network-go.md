@@ -877,69 +877,69 @@ Paged operations show `paged default/max`.
 
 | # | Tag | Method | Path (after `/proxy/network/integration`) | operationId | Success | Notes |
 | --- | --- | --- | --- | --- | --- | --- |
-| 1 | Application Info | GET | `/v1/info` | `getInfo` | 200 |  |
+| 1 | Application Info | GET | `/v1/info` | `getInfo` | 200 | |
 | 2 | Sites | GET | `/v1/sites` | `getSiteOverviewPage` | 200 | paged 25/200; filter |
 | 3 | UniFi Devices | GET | `/v1/pending-devices` | `getPendingDevicePage` | 200 | paged 25/200; filter |
 | 4 | UniFi Devices | GET | `/v1/sites/{siteId}/devices` | `getAdoptedDeviceOverviewPage` | 200 | paged 25/200; filter |
 | 5 | UniFi Devices | POST | `/v1/sites/{siteId}/devices` | `adoptDevice` | 200 | JSON body required |
-| 6 | UniFi Devices | GET | `/v1/sites/{siteId}/devices/{deviceId}` | `getAdoptedDeviceDetails` | 200 |  |
+| 6 | UniFi Devices | GET | `/v1/sites/{siteId}/devices/{deviceId}` | `getAdoptedDeviceDetails` | 200 | |
 | 7 | UniFi Devices | DELETE | `/v1/sites/{siteId}/devices/{deviceId}` | `removeDevice` | 200 | no response body |
 | 8 | UniFi Devices | POST | `/v1/sites/{siteId}/devices/{deviceId}/actions` | `executeAdoptedDeviceAction` | 200 | JSON body required; no response body |
 | 9 | UniFi Devices | POST | `/v1/sites/{siteId}/devices/{deviceId}/interfaces/ports/{portIdx}/actions` | `executePortAction` | 200 | JSON body required; no response body |
-| 10 | UniFi Devices | GET | `/v1/sites/{siteId}/devices/{deviceId}/statistics/latest` | `getAdoptedDeviceLatestStatistics` | 200 |  |
+| 10 | UniFi Devices | GET | `/v1/sites/{siteId}/devices/{deviceId}/statistics/latest` | `getAdoptedDeviceLatestStatistics` | 200 | |
 | 11 | Clients | GET | `/v1/sites/{siteId}/clients` | `getConnectedClientOverviewPage` | 200 | paged 25/200; filter |
-| 12 | Clients | GET | `/v1/sites/{siteId}/clients/{clientId}` | `getConnectedClientDetails` | 200 |  |
+| 12 | Clients | GET | `/v1/sites/{siteId}/clients/{clientId}` | `getConnectedClientDetails` | 200 | |
 | 13 | Clients | POST | `/v1/sites/{siteId}/clients/{clientId}/actions` | `executeConnectedClientAction` | 200 | JSON body required |
 | 14 | Networks | GET | `/v1/sites/{siteId}/networks` | `getNetworksOverviewPage` | 200 | paged 25/200; filter |
 | 15 | Networks | POST | `/v1/sites/{siteId}/networks` | `createNetwork` | 201 | JSON body required |
-| 16 | Networks | GET | `/v1/sites/{siteId}/networks/{networkId}` | `getNetworkDetails` | 200 |  |
+| 16 | Networks | GET | `/v1/sites/{siteId}/networks/{networkId}` | `getNetworkDetails` | 200 | |
 | 17 | Networks | PUT | `/v1/sites/{siteId}/networks/{networkId}` | `updateNetwork` | 200 | JSON body required |
 | 18 | Networks | DELETE | `/v1/sites/{siteId}/networks/{networkId}` | `deleteNetwork` | 200 | `force`; no response body |
-| 19 | Networks | GET | `/v1/sites/{siteId}/networks/{networkId}/references` | `getNetworkReferences` | 200 |  |
+| 19 | Networks | GET | `/v1/sites/{siteId}/networks/{networkId}/references` | `getNetworkReferences` | 200 | |
 | 20 | WiFi Broadcasts | GET | `/v1/sites/{siteId}/wifi/broadcasts` | `getWifiBroadcastPage` | 200 | paged 25/200; filter |
 | 21 | WiFi Broadcasts | POST | `/v1/sites/{siteId}/wifi/broadcasts` | `createWifiBroadcast` | 201 | JSON body required |
-| 22 | WiFi Broadcasts | GET | `/v1/sites/{siteId}/wifi/broadcasts/{wifiBroadcastId}` | `getWifiBroadcastDetails` | 200 |  |
+| 22 | WiFi Broadcasts | GET | `/v1/sites/{siteId}/wifi/broadcasts/{wifiBroadcastId}` | `getWifiBroadcastDetails` | 200 | |
 | 23 | WiFi Broadcasts | PUT | `/v1/sites/{siteId}/wifi/broadcasts/{wifiBroadcastId}` | `updateWifiBroadcast` | 200 | JSON body required |
 | 24 | WiFi Broadcasts | DELETE | `/v1/sites/{siteId}/wifi/broadcasts/{wifiBroadcastId}` | `deleteWifiBroadcast` | 200 | `force`; no response body |
 | 25 | Hotspot | GET | `/v1/sites/{siteId}/hotspot/vouchers` | `getVouchers` | 200 | paged 100/1000; filter |
 | 26 | Hotspot | POST | `/v1/sites/{siteId}/hotspot/vouchers` | `createVouchers` | 201 | JSON body required |
 | 27 | Hotspot | DELETE | `/v1/sites/{siteId}/hotspot/vouchers` | `deleteVouchers` | 200 | required query: `filter` |
-| 28 | Hotspot | GET | `/v1/sites/{siteId}/hotspot/vouchers/{voucherId}` | `getVoucher` | 200 |  |
-| 29 | Hotspot | DELETE | `/v1/sites/{siteId}/hotspot/vouchers/{voucherId}` | `deleteVoucher` | 200 |  |
+| 28 | Hotspot | GET | `/v1/sites/{siteId}/hotspot/vouchers/{voucherId}` | `getVoucher` | 200 | |
+| 29 | Hotspot | DELETE | `/v1/sites/{siteId}/hotspot/vouchers/{voucherId}` | `deleteVoucher` | 200 | |
 | 30 | Firewall | GET | `/v1/sites/{siteId}/firewall/policies` | `getFirewallPolicies` | 200 | paged 25/200; filter |
 | 31 | Firewall | POST | `/v1/sites/{siteId}/firewall/policies` | `createFirewallPolicy` | 201 | JSON body required |
 | 32 | Firewall | GET | `/v1/sites/{siteId}/firewall/policies/ordering` | `getFirewallPolicyOrdering` | 200 | required query: `sourceFirewallZoneId`, `destinationFirewallZoneId` |
 | 33 | Firewall | PUT | `/v1/sites/{siteId}/firewall/policies/ordering` | `updateFirewallPolicyOrdering` | 200 | required query: `sourceFirewallZoneId`, `destinationFirewallZoneId`; JSON body required |
-| 34 | Firewall | GET | `/v1/sites/{siteId}/firewall/policies/{firewallPolicyId}` | `getFirewallPolicy` | 200 |  |
+| 34 | Firewall | GET | `/v1/sites/{siteId}/firewall/policies/{firewallPolicyId}` | `getFirewallPolicy` | 200 | |
 | 35 | Firewall | PUT | `/v1/sites/{siteId}/firewall/policies/{firewallPolicyId}` | `updateFirewallPolicy` | 200 | JSON body required |
 | 36 | Firewall | PATCH | `/v1/sites/{siteId}/firewall/policies/{firewallPolicyId}` | `patchFirewallPolicy` | 200 | JSON body required |
 | 37 | Firewall | DELETE | `/v1/sites/{siteId}/firewall/policies/{firewallPolicyId}` | `deleteFirewallPolicy` | 200 | no response body |
 | 38 | Firewall | GET | `/v1/sites/{siteId}/firewall/zones` | `getFirewallZones` | 200 | paged 25/200; filter |
 | 39 | Firewall | POST | `/v1/sites/{siteId}/firewall/zones` | `createFirewallZone` | 201 | JSON body required |
-| 40 | Firewall | GET | `/v1/sites/{siteId}/firewall/zones/{firewallZoneId}` | `getFirewallZone` | 200 |  |
+| 40 | Firewall | GET | `/v1/sites/{siteId}/firewall/zones/{firewallZoneId}` | `getFirewallZone` | 200 | |
 | 41 | Firewall | PUT | `/v1/sites/{siteId}/firewall/zones/{firewallZoneId}` | `updateFirewallZone` | 200 | JSON body required |
 | 42 | Firewall | DELETE | `/v1/sites/{siteId}/firewall/zones/{firewallZoneId}` | `deleteFirewallZone` | 200 | no response body |
 | 43 | Access Control (ACL Rules) | GET | `/v1/sites/{siteId}/acl-rules` | `getAclRulePage` | 200 | paged 25/200; filter |
 | 44 | Access Control (ACL Rules) | POST | `/v1/sites/{siteId}/acl-rules` | `createAclRule` | 201 | JSON body required |
-| 45 | Access Control (ACL Rules) | GET | `/v1/sites/{siteId}/acl-rules/ordering` | `getAclRuleOrdering` | 200 |  |
+| 45 | Access Control (ACL Rules) | GET | `/v1/sites/{siteId}/acl-rules/ordering` | `getAclRuleOrdering` | 200 | |
 | 46 | Access Control (ACL Rules) | PUT | `/v1/sites/{siteId}/acl-rules/ordering` | `updateAclRuleOrdering` | 200 | JSON body required |
-| 47 | Access Control (ACL Rules) | GET | `/v1/sites/{siteId}/acl-rules/{aclRuleId}` | `getAclRule` | 200 |  |
+| 47 | Access Control (ACL Rules) | GET | `/v1/sites/{siteId}/acl-rules/{aclRuleId}` | `getAclRule` | 200 | |
 | 48 | Access Control (ACL Rules) | PUT | `/v1/sites/{siteId}/acl-rules/{aclRuleId}` | `updateAclRule` | 200 | JSON body required |
 | 49 | Access Control (ACL Rules) | DELETE | `/v1/sites/{siteId}/acl-rules/{aclRuleId}` | `deleteAclRule` | 200 | no response body |
 | 50 | Switching | GET | `/v1/sites/{siteId}/switching/lags` | `getLagPage` | 200 | paged 25/200; filter |
-| 51 | Switching | GET | `/v1/sites/{siteId}/switching/lags/{lagId}` | `getLag` | 200 |  |
+| 51 | Switching | GET | `/v1/sites/{siteId}/switching/lags/{lagId}` | `getLag` | 200 | |
 | 52 | Switching | GET | `/v1/sites/{siteId}/switching/mc-lag-domains` | `getMcLagDomainPage` | 200 | paged 25/200; filter |
-| 53 | Switching | GET | `/v1/sites/{siteId}/switching/mc-lag-domains/{mcLagDomainId}` | `getMcLagDomain` | 200 |  |
+| 53 | Switching | GET | `/v1/sites/{siteId}/switching/mc-lag-domains/{mcLagDomainId}` | `getMcLagDomain` | 200 | |
 | 54 | Switching | GET | `/v1/sites/{siteId}/switching/switch-stacks` | `getSwitchStackPage` | 200 | paged 25/200; filter |
-| 55 | Switching | GET | `/v1/sites/{siteId}/switching/switch-stacks/{switchStackId}` | `getSwitchStack` | 200 |  |
+| 55 | Switching | GET | `/v1/sites/{siteId}/switching/switch-stacks/{switchStackId}` | `getSwitchStack` | 200 | |
 | 56 | DNS Policies | GET | `/v1/sites/{siteId}/dns/policies` | `getDnsPolicyPage` | 200 | paged 25/200; filter |
 | 57 | DNS Policies | POST | `/v1/sites/{siteId}/dns/policies` | `createDnsPolicy` | 201 | JSON body required |
-| 58 | DNS Policies | GET | `/v1/sites/{siteId}/dns/policies/{dnsPolicyId}` | `getDnsPolicy` | 200 |  |
+| 58 | DNS Policies | GET | `/v1/sites/{siteId}/dns/policies/{dnsPolicyId}` | `getDnsPolicy` | 200 | |
 | 59 | DNS Policies | PUT | `/v1/sites/{siteId}/dns/policies/{dnsPolicyId}` | `updateDnsPolicy` | 200 | JSON body required |
 | 60 | DNS Policies | DELETE | `/v1/sites/{siteId}/dns/policies/{dnsPolicyId}` | `deleteDnsPolicy` | 200 | no response body |
 | 61 | Traffic Matching Lists | GET | `/v1/sites/{siteId}/traffic-matching-lists` | `getTrafficMatchingLists` | 200 | paged 25/200; filter |
 | 62 | Traffic Matching Lists | POST | `/v1/sites/{siteId}/traffic-matching-lists` | `createTrafficMatchingList` | 201 | JSON body required |
-| 63 | Traffic Matching Lists | GET | `/v1/sites/{siteId}/traffic-matching-lists/{trafficMatchingListId}` | `getTrafficMatchingList` | 200 |  |
+| 63 | Traffic Matching Lists | GET | `/v1/sites/{siteId}/traffic-matching-lists/{trafficMatchingListId}` | `getTrafficMatchingList` | 200 | |
 | 64 | Traffic Matching Lists | PUT | `/v1/sites/{siteId}/traffic-matching-lists/{trafficMatchingListId}` | `updateTrafficMatchingList` | 200 | JSON body required |
 | 65 | Traffic Matching Lists | DELETE | `/v1/sites/{siteId}/traffic-matching-lists/{trafficMatchingListId}` | `deleteTrafficMatchingList` | 200 | no response body |
 | 66 | Supporting Resources | GET | `/v1/countries` | `getCountries` | 200 | paged 25/200; filter |
