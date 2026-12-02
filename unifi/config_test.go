@@ -13,11 +13,11 @@ import (
 	"github.com/chindada/network_unifi/unifi"
 )
 
-func TestLoadConfig(t *testing.T) {
+func TestCloudConfig(t *testing.T) {
 	t.Chdir(t.TempDir())
-	env := []string{"UNIFI_CONSOLE_URL=https://console.test:443/", "UNIFI_API_KEY=process-key"}
+	env := []string{"UNIFI_CONSOLE_ID=process:host", "UNIFI_API_KEY=process-key"}
 	cfg, loadErr := unifi.LoadConfig("", env)
-	if loadErr != nil || cfg.ConsoleURL != "https://console.test:443" {
+	if loadErr != nil || cfg.ConsoleID != "process:host" {
 		t.Fatalf("implicit default: %v", loadErr)
 	}
 	if _, err := unifi.LoadConfig("./.env", env); err == nil {
@@ -25,7 +25,7 @@ func TestLoadConfig(t *testing.T) {
 	}
 
 	path := filepath.Join(t.TempDir(), "fixture.env")
-	data := "BASE=file\nUNIFI_CONSOLE_URL=https://file.test\nUNIFI_API_KEY='$literal'\n"
+	data := "BASE=file\nUNIFI_CONSOLE_ID=file:host\nUNIFI_API_KEY='$literal'\n"
 	if err := os.WriteFile(path, []byte(data), 0o644); err != nil {
 		t.Fatal(err)
 	}
@@ -33,7 +33,7 @@ func TestLoadConfig(t *testing.T) {
 		t.Fatal(err)
 	}
 	cfg, loadErr = unifi.LoadConfig(path, env)
-	if loadErr != nil || cfg.ConsoleURL != "https://console.test:443" || cfg.Scrub("process-key") != "[REDACTED]" ||
+	if loadErr != nil || cfg.ConsoleID != "process:host" || cfg.Scrub("process-key") != "[REDACTED]" ||
 		len(cfg.Warnings) != 1 {
 		t.Fatalf("process precedence or permissions: %v", loadErr)
 	}
@@ -43,7 +43,7 @@ func TestLoadConfig(t *testing.T) {
 	}
 
 	t.Setenv("ONLY_PROCESS", "process")
-	data = "BASE=file\nUNIFI_CONSOLE_URL=https://file.test\nUNIFI_API_KEY=$BASE-$ONLY_PROCESS-suffix\nSHELL_CANDIDATE='$(touch unexpected)'\n"
+	data = "BASE=file\nUNIFI_CONSOLE_ID=file:host\nUNIFI_API_KEY=$BASE-$ONLY_PROCESS-suffix\nSHELL_CANDIDATE='$(touch unexpected)'\n"
 	if err := os.WriteFile(path, []byte(data), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -54,15 +54,39 @@ func TestLoadConfig(t *testing.T) {
 	if _, err := os.Stat("unexpected"); !errors.Is(err, os.ErrNotExist) {
 		t.Fatal("dotenv unexpectedly executed a command")
 	}
+}
 
-	for _, bad := range []string{"http://console.test", "https://console.test/path", "https://name@console.test", "https://console.test?", "https://console.test#", "https://console.test/%2F", "https://console.test:65536", "https://:443"} {
-		_, err := unifi.LoadConfig("", []string{"UNIFI_CONSOLE_URL=" + bad, "UNIFI_API_KEY=process-key"})
-		assertKind(t, err, unifi.ConfigInvalid)
+func TestCloudConfigRejectsUnsafeValues(t *testing.T) {
+	t.Parallel()
+
+	const key = "synthetic-key+/=%"
+	env := []string{"UNIFI_API_KEY=" + key, "UNIFI_CONSOLE_ID=fixture:host"}
+	file := filepath.Join(t.TempDir(), "fixture.env")
+	if err := os.WriteFile(file, nil, 0o600); err != nil {
+		t.Fatal(err)
 	}
-	for _, extra := range []string{"UNIFI_SITE_ID=not-a-uuid", "UNIFI_API_KEY=has space", "UNIFI_TLS_SERVER_NAME=console.test", "UNIFI_TLS_SERVER_NAME=127.0.0.1", "UNIFI_TLS_SERVER_NAME=*.console.test", "UNIFI_TLS_SERVER_NAME=console.test."} {
-		_, err := unifi.LoadConfig("", append(append([]string{}, env...), extra))
-		assertKind(t, err, unifi.ConfigInvalid)
+	for _, bad := range []string{"", ".", "..", "x/y", "x%2Fy", "x%252Fy", "x?y", "x#y", "x y", "x\\y", "x\ny",
+		"https://console.test", key, "echo-" + url.QueryEscape(key), "echo-" + url.PathEscape(key)} {
+		_, err := unifi.LoadConfig(file, []string{env[0], "UNIFI_CONSOLE_ID=" + bad})
+		e := assertKind(t, err, unifi.ConfigInvalid)
+		if e.Message != "UNIFI_CONSOLE_ID is invalid" {
+			t.Fatal("unsafe Console ID diagnostic")
+		}
 	}
+	for _, name := range []string{"UNIFI_CONSOLE_URL", "UNIFI_CA_FILE", "UNIFI_TLS_SERVER_NAME", "UNIFI_SITE_ID"} {
+		_, err := unifi.LoadConfig(file, append(append([]string{}, env...), name+"=value-sentinel"))
+		e := assertKind(t, err, unifi.ConfigInvalid)
+		if !strings.Contains(e.Message, name) {
+			t.Fatal("missing rejected variable name")
+		}
+		requireNoLeak(t, e, "value-sentinel")
+	}
+	secret, err := unifi.NewSecret("embedded-key")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = unifi.New(unifi.Config{ConsoleID: "prefix:embedded-key", APIKey: secret})
+	assertKind(t, err, unifi.ConfigInvalid)
 }
 
 func TestDotenvParseErrorRedacted(t *testing.T) {

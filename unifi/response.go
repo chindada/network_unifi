@@ -122,7 +122,8 @@ func classifyBody(mediaType string, data []byte, validateJSON bool) string {
 }
 
 func (c *Client) readAPIError(op catalog.Operation, resp *http.Response) *Error {
-	data, err := io.ReadAll(io.LimitReader(resp.Body, maxErrorBody))
+	limit := min(c.options.maxResponseBytes, maxErrorBody)
+	data, err := io.ReadAll(io.LimitReader(resp.Body, limit))
 	if err != nil {
 		failure := c.operationError(transportKind(err), op)
 		failure.Status, failure.rawBody = resp.StatusCode, data

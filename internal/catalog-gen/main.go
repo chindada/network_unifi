@@ -81,10 +81,11 @@ type row struct {
 func main() {
 	spec := flag.String("spec", "", "pinned OpenAPI file")
 	out := flag.String("out", "", "output Go file, or - for stdout")
+	mode := flag.String("mode", "catalog", "output: catalog, or writeroots for the approved request roots")
 	flag.Parse()
 	data, err := os.ReadFile(*spec)
 	if err == nil {
-		data, err = generate(data)
+		data, err = generateMode(*mode, data)
 	}
 	if err == nil {
 		if *out == "-" {
@@ -96,6 +97,18 @@ func main() {
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "catalog-gen:", err)
 		os.Exit(1)
+	}
+}
+
+// generateMode keeps the catalog and write-root outputs independent. The default mode emits the catalog.
+func generateMode(mode string, data []byte) ([]byte, error) {
+	switch mode {
+	case "catalog":
+		return generate(data)
+	case "writeroots":
+		return generateWriteRoots(data)
+	default:
+		return nil, fmt.Errorf("unknown mode %q", mode)
 	}
 }
 

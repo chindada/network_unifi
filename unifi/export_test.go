@@ -2,10 +2,14 @@ package unifi
 
 import (
 	"context"
+	"crypto/x509"
 	"net/http"
+	"net/netip"
 	"net/url"
+	"time"
 
 	"github.com/chindada/network_unifi/catalog"
+	"github.com/chindada/network_unifi/internal/wirefixture"
 )
 
 // BuildRequestForTest exposes request construction to the external wire contract.
@@ -42,4 +46,25 @@ func (c *Client) SetTransportForTest(transport http.RoundTripper) {
 func ErrorWithRawBodyForTest(value Error, body []byte) *Error {
 	value.rawBody = body
 	return &value
+}
+
+// UseFixtureForTest applies a context-bound transport and fast pace to legacy SDK suites.
+func (c *Client) UseFixtureForTest(ctx context.Context) {
+	c.transport = newTransport(ctx)
+	c.options.interval = time.Millisecond
+}
+
+// RoundTripFixtureForTest sends contract requests through the loopback binding only.
+func (c *Client) RoundTripFixtureForTest(
+	req *http.Request, addr string, cert *x509.Certificate,
+) (*http.Response, error) {
+	peer, err := netip.ParseAddrPort(addr)
+	if err != nil {
+		return nil, err
+	}
+	ctx, err := wirefixture.Bind(req.Context(), peer, cert)
+	if err != nil {
+		return nil, err
+	}
+	return newTransport(ctx).RoundTrip(req.WithContext(ctx))
 }

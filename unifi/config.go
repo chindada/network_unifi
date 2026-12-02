@@ -1,36 +1,64 @@
 package unifi
 
 import (
-	"crypto/x509"
 	"errors"
-	"net"
-	"net/url"
 	"os"
-	"strconv"
 	"strings"
+	"unicode"
 
 	"github.com/joho/godotenv"
 )
 
-// Config holds the validated console origin, credentials, and optional site and trust settings.
-// For example, ConsoleURL is "https://console.test:443" with no trailing slash.
+// CloudOrigin is the fixed UniFi cloud origin recorded in new snapshots.
+const CloudOrigin = "https://api.ui.com"
+
+// Config selects a Cloud Connector console and optionally a site within it.
+// ConsoleID is the opaque Site Manager host ID, such as "fixture:console".
 type Config struct {
-	ConsoleURL                    string
-	APIKey                        Secret
-	SiteID, CAFile, TLSServerName string
-	Warnings                      []string
+	ConsoleID string
+	APIKey    Secret
+	SiteID    string
+	Warnings  []string
 }
 
 // LoadConfig reads one dotenv file, overlays nonempty environment values, and validates the result.
 // An empty envFile selects the optional ./.env default.
 func LoadConfig(envFile string, environ []string) (Config, error) {
+	values, warnings, err := configValues(envFile, environ)
+	if err != nil {
+		return Config{}, err
+	}
+	key, err := NewSecret(values["UNIFI_API_KEY"])
+	if err != nil {
+		return Config{}, err
+	}
+	cfg := Config{
+		ConsoleID: values["UNIFI_CONSOLE_ID"], APIKey: key, SiteID: values["UNIFI_SITE_ID"], Warnings: warnings,
+	}
+	if validationErr := cfg.validate(); validationErr != nil {
+		return Config{}, validationErr
+	}
+	return cfg, nil
+}
+
+// LoadAPIKey loads the Site Manager credential without requiring a Console ID or site.
+func LoadAPIKey(envFile string, environ []string) (Secret, error) {
+	values, _, err := configValues(envFile, environ)
+	if err != nil {
+		return Secret{}, err
+	}
+	return NewSecret(values["UNIFI_API_KEY"])
+}
+
+// configValues shares dotenv precedence and legacy-setting rejection with host bootstrap.
+func configValues(envFile string, environ []string) (map[string]string, []string, error) {
 	implicit := envFile == ""
 	if implicit {
 		envFile = "./.env"
 	}
 	values, warnings, err := readEnv(envFile, implicit)
 	if err != nil {
-		return Config{}, err
+		return nil, nil, err
 	}
 	for _, entry := range environ {
 		key, value, ok := strings.Cut(entry, "=")
@@ -38,23 +66,12 @@ func LoadConfig(envFile string, environ []string) (Config, error) {
 			values[key] = value
 		}
 	}
-	key, err := NewSecret(values["UNIFI_API_KEY"])
-	if err != nil {
-		return Config{}, err
+	for _, key := range []string{"UNIFI_CONSOLE_URL", "UNIFI_CA_FILE", "UNIFI_TLS_SERVER_NAME"} {
+		if values[key] != "" {
+			return nil, nil, &Error{Kind: ConfigInvalid, Message: key + " is no longer supported"}
+		}
 	}
-	cfg := Config{
-		ConsoleURL: values["UNIFI_CONSOLE_URL"], APIKey: key, SiteID: values["UNIFI_SITE_ID"],
-		CAFile: values["UNIFI_CA_FILE"], TLSServerName: values["UNIFI_TLS_SERVER_NAME"], Warnings: warnings,
-	}
-	origin, err := cfg.validate()
-	if err != nil {
-		return Config{}, err
-	}
-	if _, rootErr := trustRoots(cfg.CAFile); rootErr != nil {
-		return Config{}, rootErr
-	}
-	cfg.ConsoleURL = origin.Scheme + "://" + origin.Host
-	return cfg, nil
+	return values, warnings, nil
 }
 
 // readEnv reports file failures without retaining raw dotenv content or parser errors.
@@ -81,49 +98,28 @@ func readEnv(path string, optional bool) (map[string]string, []string, error) {
 	return values, warnings, nil
 }
 
-// validate checks configuration supplied by either dotenv or a programmatic caller.
-func (cfg Config) validate() (*url.URL, error) {
-	origin, err := url.Parse(cfg.ConsoleURL)
-	if err != nil || origin.Scheme != "https" || origin.Hostname() == "" || origin.User != nil ||
-		origin.ForceQuery || origin.RawQuery != "" || strings.Contains(cfg.ConsoleURL, "#") ||
-		origin.RawPath != "" || origin.Path != "" && origin.Path != "/" || strings.HasSuffix(origin.Host, ":") {
-		return nil, invalidConfig("UNIFI_CONSOLE_URL")
-	}
-	if port := origin.Port(); port != "" {
-		n, portErr := strconv.ParseUint(port, 10, 16)
-		if portErr != nil || n == 0 {
-			return nil, invalidConfig("UNIFI_CONSOLE_URL")
-		}
-	}
+// validate applies the same checks to dotenv and programmatic callers.
+func (cfg Config) validate() error {
 	if cfg.APIKey.value == "" {
-		return nil, invalidConfig("UNIFI_API_KEY")
+		return invalidConfig("UNIFI_API_KEY")
+	}
+	if err := validateConsoleID(cfg.ConsoleID, cfg.APIKey); err != nil {
+		return err
 	}
 	if cfg.SiteID != "" && !validUUID(cfg.SiteID) {
-		return nil, invalidConfig("UNIFI_SITE_ID")
+		return invalidConfig("UNIFI_SITE_ID")
 	}
-	if cfg.TLSServerName != "" && (cfg.CAFile == "" || !validDNSName(cfg.TLSServerName)) {
-		return nil, invalidConfig("UNIFI_TLS_SERVER_NAME")
-	}
-	return origin, nil
+	return nil
 }
 
-// trustConfig leaves the transport on system roots when its pool is nil.
-type trustConfig struct{ pool *x509.CertPool }
-
-// trustRoots loads an exclusive PEM pool when configured.
-func trustRoots(path string) (trustConfig, error) {
-	if path == "" {
-		return trustConfig{}, nil
+// validateConsoleID checks one unescaped path segment, including for prior-record bindings.
+func validateConsoleID(id string, key Secret) error {
+	if id == "" || id == "." || id == ".." || strings.ContainsAny(id, "/\\?#%") ||
+		strings.ContainsFunc(id, func(r rune) bool { return unicode.IsSpace(r) || unicode.IsControl(r) }) ||
+		key.contains(id) {
+		return invalidConfig("UNIFI_CONSOLE_ID")
 	}
-	data, err := os.ReadFile(path)
-	if err != nil {
-		return trustConfig{}, invalidConfig("UNIFI_CA_FILE")
-	}
-	roots := x509.NewCertPool()
-	if !roots.AppendCertsFromPEM(data) {
-		return trustConfig{}, invalidConfig("UNIFI_CA_FILE")
-	}
-	return trustConfig{pool: roots}, nil
+	return nil
 }
 
 // invalidConfig names the rejected variable without embedding a supplied value.
@@ -151,24 +147,6 @@ func validUUID(value string) bool {
 			}
 		default:
 			if (ch < '0' || ch > '9') && (ch < 'a' || ch > 'f') && (ch < 'A' || ch > 'F') {
-				return false
-			}
-		}
-	}
-	return true
-}
-
-// validDNSName recognizes DNS SAN names such as console.test without an IP, port, or wildcard.
-func validDNSName(name string) bool {
-	if len(name) > 253 || net.ParseIP(name) != nil {
-		return false
-	}
-	for label := range strings.SplitSeq(name, ".") {
-		if len(label) == 0 || len(label) > 63 || label[0] == '-' || label[len(label)-1] == '-' {
-			return false
-		}
-		for _, ch := range label {
-			if (ch < 'a' || ch > 'z') && (ch < 'A' || ch > 'Z') && (ch < '0' || ch > '9') && ch != '-' {
 				return false
 			}
 		}

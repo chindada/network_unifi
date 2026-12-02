@@ -114,6 +114,7 @@ func TestRepairR2TypedRedaction(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	useFixture(t, c, server)
 	sites, err := c.Sites(context.Background())
 	if err != nil || len(sites) != 1 || sites[0].Name == nil {
 		t.Fatalf("sites %+v err %v", sites, err)
@@ -190,6 +191,7 @@ func TestRepairR3AddressRedactionOrdering(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	useFixture(t, c, server)
 	n, err := c.NetworkDetails(context.Background(), testSite, itemID(1))
 	if err != nil || n.GatewayManagedNetworkDetails == nil || n.GatewayManagedNetworkDetails.Ipv4Configuration == nil {
 		t.Fatalf("typed %+v err %v", n, err)

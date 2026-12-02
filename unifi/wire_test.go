@@ -54,7 +54,7 @@ func sampleRequest(op catalog.Operation) (unifi.CallInput, string) {
 	if query := in.Query.Encode(); query != "" {
 		path += "?" + query
 	}
-	return in, "/proxy/network/integration" + path
+	return in, mockconsole.ConnectorMount + path
 }
 
 func TestWireCatalog(t *testing.T) {
@@ -83,7 +83,10 @@ func TestWireCatalog(t *testing.T) {
 			other++
 		}
 	}
-	mock := mockconsole.New(expected, wireKey)
+	mock, fixtureErr := mockconsole.New(expected, wireKey)
+	if fixtureErr != nil {
+		t.Fatal(fixtureErr)
+	}
 	t.Cleanup(mock.Close)
 	client := newMockClient(t, mock.Server)
 	for _, tc := range cases {
@@ -127,13 +130,10 @@ func dispatchMockWrite(
 	if err != nil {
 		return nil, err
 	}
-	origin, _ := url.Parse(server.URL)
-	if req.URL.Scheme != "https" || req.URL.Host != origin.Host {
-		return nil, fmt.Errorf("test request left loopback fixture")
+	if req.URL.Scheme != "https" || req.URL.Host != "api.ui.com" {
+		return nil, fmt.Errorf("test request left pinned authority")
 	}
-	local := *server.Client()
-	local.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
-	resp, err := local.Do(req)
+	resp, err := c.RoundTripFixtureForTest(req, server.Listener.Addr().String(), server.Certificate())
 	if err != nil {
 		return nil, err
 	}
@@ -186,7 +186,7 @@ func TestProductionGETOnly(t *testing.T) {
 	var requests, dials atomic.Int32
 	server := tlsFixture(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		requests.Add(1)
-		if r.Method != http.MethodGet || r.URL.Path != "/proxy/network/integration/v1/info" {
+		if r.Method != http.MethodGet || r.URL.Path != mockconsole.ConnectorMount+"/v1/info" {
 			t.Error("unexpected wire request")
 		}
 		w.Header().Set("Content-Type", "application/json")
@@ -243,5 +243,90 @@ func TestNoProductionMutationSeam(t *testing.T) {
 				t.Fatalf("%s contains %s", f.Name(), token)
 			}
 		}
+	}
+}
+
+// TestConnectorReadWire uses the production builder and a context-scoped TLS peer.
+func TestConnectorReadWire(t *testing.T) {
+	t.Parallel()
+
+	fixture, err := mockconsole.NewCloud(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("X-Api-Key") != wireKey {
+			t.Error("missing fixture credential in header")
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"applicationVersion":"11.0.104"}`)
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(fixture.Close)
+	ctx, err := fixture.Context(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	key, err := unifi.NewSecret(wireKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c, err := unifi.New(unifi.Config{ConsoleID: "opaque:console", APIKey: key})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, callErr := c.Call(ctx, catalog.GetInfo, unifi.CallInput{}); callErr != nil {
+		t.Fatal(callErr)
+	}
+	if got := fixture.WireRequests(); len(got) != 1 || got[0] != (mockconsole.WireRequest{
+		Method: http.MethodGet, Host: "api.ui.com", URI: "/v1/connector/consoles/opaque:console/proxy/network/integration/v1/info",
+	}) {
+		t.Fatalf("unexpected wire metadata: %+v", got)
+	}
+}
+
+// TestConnectorRejectsKeyInRequestURI checks both catalog input paths before any dial.
+func TestConnectorRejectsKeyInRequestURI(t *testing.T) {
+	t.Parallel()
+
+	const keyText = "synthetic-uri-key+/="
+	for _, tc := range []struct {
+		name, credential, filter string
+	}{
+		{name: "configured site ID", credential: fixtureID},
+		{name: "raw filter", credential: keyText, filter: keyText},
+		{name: "query escape", credential: keyText, filter: url.QueryEscape(keyText)},
+		{name: "path escape", credential: keyText, filter: url.PathEscape(keyText)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			key, err := unifi.NewSecret(tc.credential)
+			if err != nil {
+				t.Fatal(err)
+			}
+			cfg := unifi.Config{ConsoleID: mockconsole.ConsoleID, APIKey: key, SiteID: fixtureID}
+			c, err := unifi.New(cfg)
+			if err != nil {
+				t.Fatal(err)
+			}
+			server := tlsFixture(t, http.NotFoundHandler())
+			useFixture(t, c, server)
+			var dials atomic.Int32
+			tr := c.TransportForTest().(*http.Transport)
+			dial := tr.DialContext
+			tr.DialContext = func(ctx context.Context, network, address string) (net.Conn, error) {
+				dials.Add(1)
+				return dial(ctx, network, address)
+			}
+			input := unifi.CallInput{Path: map[string]string{"siteId": cfg.SiteID}}
+			if tc.filter != "" {
+				input.Query = url.Values{"filter": {"name.eq('" + tc.filter + "')"}}
+			}
+			_, err = c.Call(t.Context(), "getNetworksOverviewPage", input)
+			if dials.Load() != 0 {
+				t.Fatal("request containing credential material attempted a dial")
+			}
+			e := assertKind(t, err, unifi.InvalidParameter)
+			requireNoLeak(t, e, tc.credential, url.QueryEscape(tc.credential), url.PathEscape(tc.credential))
+		})
 	}
 }

@@ -35,7 +35,8 @@ func (c *Client) buildRequest(ctx context.Context, op catalog.Operation, input C
 		hasBody && !json.Valid(input.Body) {
 		return nil, c.parameterError(op, InvalidParameter, "request body")
 	}
-	target := c.origin + "/proxy/network/integration" + path
+	const connectorPrefix = CloudOrigin + "/v1/connector/consoles/"
+	target := connectorPrefix + url.PathEscape(c.cfg.ConsoleID) + "/proxy/network/integration" + path
 	if encoded := query.Encode(); encoded != "" {
 		target += "?" + encoded
 	}
@@ -65,7 +66,7 @@ func (c *Client) requestPath(op catalog.Operation, input map[string]string) (str
 		if !ok || value == "" {
 			return "", c.parameterError(op, MissingRequiredParameter, parameter.Name)
 		}
-		if !validParameter(parameter, value) {
+		if !validParameter(parameter, value) || c.cfg.APIKey.contains(value) {
 			return "", c.parameterError(op, InvalidParameter, parameter.Name)
 		}
 		path = strings.ReplaceAll(path, "{"+parameter.Name+"}", url.PathEscape(value))
@@ -90,7 +91,7 @@ func (c *Client) requestQuery(op catalog.Operation, input url.Values) (url.Value
 		if len(values) == 0 || parameter.Required && len(values) == 1 && values[0] == "" {
 			return nil, c.parameterError(op, MissingRequiredParameter, parameter.Name)
 		}
-		if len(values) != 1 || !validParameter(parameter, values[0]) {
+		if len(values) != 1 || !validParameter(parameter, values[0]) || c.cfg.APIKey.contains(values[0]) {
 			return nil, c.parameterError(op, InvalidParameter, parameter.Name)
 		}
 		query.Set(parameter.Name, values[0])

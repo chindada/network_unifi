@@ -2,11 +2,10 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
-	"encoding/pem"
 	"io"
 	"net/http"
-	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -22,27 +21,32 @@ const fixtureKey = "synthetic-cli-key"
 
 func invoke(t *testing.T, args ...string) (int, string, string) {
 	t.Helper()
+	return invokeWithContext(t.Context(), args...)
+}
+
+func invokeWithContext(ctx context.Context, args ...string) (int, string, string) {
 	var out, stderr bytes.Buffer
-	code := runWithEnv(t.Context(), args, &out, &stderr, nil)
+	code := runWithEnv(ctx, args, &out, &stderr, nil)
 	return code, out.String(), stderr.String()
 }
 
-// cliFile supplies fixture-only credentials and CA; never uses the checkout dotenv.
-func cliFile(t *testing.T, s *httptest.Server) string {
+// cloudContext binds a CLI invocation to its own TLS fixture.
+func cloudContext(t *testing.T, fixture *mockconsole.Cloud) context.Context {
 	t.Helper()
-	d := t.TempDir()
-	ca := filepath.Join(d, "ca.pem")
-	if err := os.WriteFile(
-		ca,
-		pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: s.Certificate().Raw}),
-		0o600,
-	); err != nil {
+	ctx, err := fixture.Context(t.Context())
+	if err != nil {
 		t.Fatal(err)
 	}
-	f := filepath.Join(d, "fixture.env")
+	return ctx
+}
+
+// cliFile supplies only synthetic credentials and a synthetic Console ID.
+func cliFile(t *testing.T) string {
+	t.Helper()
+	f := filepath.Join(t.TempDir(), "fixture.env")
 	if err := os.WriteFile(
 		f,
-		[]byte("UNIFI_CONSOLE_URL="+s.URL+"\nUNIFI_CA_FILE="+ca+"\nUNIFI_API_KEY="+fixtureKey+"\n"),
+		[]byte("UNIFI_CONSOLE_ID="+mockconsole.ConsoleID+"\nUNIFI_API_KEY="+fixtureKey+"\n"),
 		0o600,
 	); err != nil {
 		t.Fatal(err)
@@ -90,15 +94,18 @@ func TestCommandContract(t *testing.T) {
 func consoleFixture(t *testing.T) (*mockconsole.Scenario, []string) {
 	t.Helper()
 
-	mock := mockconsole.NewScenario(fixtureKey, map[string]mockconsole.Reply{
+	mock, fixtureErr := mockconsole.NewScenario(fixtureKey, map[string]mockconsole.Reply{
 		"GET /v1/info": {Body: `{"applicationVersion":"11.0.104"}`},
 		"GET /v1/sites": {
 			Items: []string{`{"id":"` + fixtureSite + `","name":"Fixture","internalReference":"fixture"}`},
 		},
 		"GET /v1/pending-devices": {Items: []string{}},
 	})
+	if fixtureErr != nil {
+		t.Fatal(fixtureErr)
+	}
 	t.Cleanup(mock.Close)
-	f := cliFile(t, mock.Server)
+	f := cliFile(t)
 	live := []string{"--env-file", f, "--rps", "10000", "--timeout", "3s", "--max-response-bytes", "200000"}
 	return mock, live
 }
@@ -107,6 +114,7 @@ func consoleFixture(t *testing.T) (*mockconsole.Scenario, []string) {
 func TestConsoleCommandContract(t *testing.T) {
 	t.Parallel()
 	mock, live := consoleFixture(t)
+	ctx := cloudContext(t, mock.Cloud)
 	f := live[1]
 
 	if code, out, _ := invoke(
@@ -119,17 +127,20 @@ func TestConsoleCommandContract(t *testing.T) {
 		len(mock.Requests()) != 0 {
 		t.Fatal("config check performed I/O or failed to redact")
 	}
-	if code, out, diag := invoke(
-		t,
+	if code, out, diag := invokeWithContext(
+		ctx,
 		append(live, "info")...); code != 0 ||
 		!strings.Contains(out, `"versionMatch":"exact"`) {
 		t.Fatalf("info %d %s %s", code, out, diag)
 	}
-	if code, out, diag := invoke(t, append(live, "sites")...); code != 0 || !strings.Contains(out, fixtureSite) {
+	if code, out, diag := invokeWithContext(
+		ctx,
+		append(live, "sites")...); code != 0 ||
+		!strings.Contains(out, fixtureSite) {
 		t.Fatalf("sites %d %s %s", code, out, diag)
 	}
-	if code, _, diag := invoke(
-		t,
+	if code, _, diag := invokeWithContext(
+		ctx,
 		append(
 			live,
 			"get",
@@ -140,7 +151,7 @@ func TestConsoleCommandContract(t *testing.T) {
 		!strings.Contains(diag, "Fixture") {
 		t.Fatalf("missing site %d: %s", code, diag)
 	}
-	if code, _, _ := invoke(t, append(live, "get", "getDpiApplications")...); code != 1 {
+	if code, _, _ := invokeWithContext(ctx, append(live, "get", "getDpiApplications")...); code != 1 {
 		t.Fatalf("API error exit=%d", code)
 	}
 }
@@ -149,12 +160,13 @@ func TestConsoleCommandContract(t *testing.T) {
 func TestBaselineCommandContract(t *testing.T) {
 	t.Parallel()
 	mock, live := consoleFixture(t)
+	ctx := cloudContext(t, mock.Cloud)
 	// An unreadable env path proves topology doesn't consult dotenv.
 	bad := filepath.Join(t.TempDir(), "missing.env")
 
 	p := filepath.Join(t.TempDir(), "private", "baseline.json")
-	if code, _, diag := invoke(
-		t,
+	if code, _, diag := invokeWithContext(
+		ctx,
 		append(live, "baseline", "--site", absentSite, "--out", p, "--reference-data")...); code != 3 {
 		t.Fatalf("baseline exit=%d: %s", code, diag)
 	}
@@ -163,7 +175,7 @@ func TestBaselineCommandContract(t *testing.T) {
 		t.Fatal(err)
 	}
 	if !strings.Contains(string(raw), fixtureSite) || !strings.Contains(string(raw), absentSite) ||
-		strings.Contains(string(raw), fixtureKey) {
+		!strings.Contains(string(raw), "https://api.ui.com") || strings.Contains(string(raw), fixtureKey) {
 		t.Fatal("baseline content mismatch")
 	}
 	for path, mode := range map[string]os.FileMode{p: 0o600, filepath.Dir(p): 0o700} {
@@ -194,14 +206,17 @@ func TestCLIOutputRedaction(t *testing.T) {
 	t.Parallel()
 
 	const wifi = `{"type":"STANDARD","id":"` + fixtureSite + `","name":"wifi","securityConfiguration":{"type":"WPA2_PERSONAL","passphrase":"PASS_SENTINEL"},"wifiCredentialBlob":"UNKNOWN_SENTINEL"}`
-	mock := mockconsole.NewScenario(fixtureKey, map[string]mockconsole.Reply{
+	mock, fixtureErr := mockconsole.NewScenario(fixtureKey, map[string]mockconsole.Reply{
 		"GET /v1/sites/" + fixtureSite + "/wifi/broadcasts/" + fixtureSite: {Body: wifi},
 		"GET /v1/sites/" + fixtureSite + "/wifi/broadcasts":                {Items: []string{wifi}},
 		"GET /v1/sites/" + fixtureSite + "/acl-rules/" + fixtureSite:       {Body: `{"displayName":"ACL_SENTINEL"}`},
 		"GET /v1/sites/" + fixtureSite + "/clients/" + fixtureSite:         {Body: `{"name":"CLIENT_SENTINEL"}`},
 	})
+	if fixtureErr != nil {
+		t.Fatal(fixtureErr)
+	}
 	t.Cleanup(mock.Close)
-	f := cliFile(t, mock.Server)
+	f := cliFile(t)
 	for _, tc := range []struct {
 		id, key string
 		extra   []string
@@ -216,7 +231,7 @@ func TestCLIOutputRedaction(t *testing.T) {
 		if tc.key != "" {
 			args = append(args, "--path", tc.key+"="+fixtureSite)
 		}
-		code, out, diag := invoke(t, append(args, tc.extra...)...)
+		code, out, diag := invokeWithContext(cloudContext(t, mock.Cloud), append(args, tc.extra...)...)
 		if code != 0 || !json.Valid([]byte(out)) || strings.Contains(out+diag, "SENTINEL") ||
 			strings.Contains(out+diag, fixtureKey) {
 			t.Fatalf("%s output was not safe, code=%d", tc.id, code)
@@ -251,13 +266,16 @@ func TestCLIDiagnosticRedaction(t *testing.T) {
 		t.Run(tc.class, func(t *testing.T) {
 			t.Parallel()
 
-			s := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			s, err := mockconsole.NewCloud(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 				w.Header().Set(tc.header, tc.value)
 				w.WriteHeader(tc.status)
 				_, _ = io.WriteString(w, `{"message":"SERVER_SENTINEL `+fixtureKey+`","requestPath":"/`+fixtureKey+`"}`)
 			}))
+			if err != nil {
+				t.Fatal(err)
+			}
 			t.Cleanup(s.Close)
-			code, out, diag := invoke(t, "--env-file", cliFile(t, s), "get", "getInfo")
+			code, out, diag := invokeWithContext(cloudContext(t, s), "--env-file", cliFile(t), "get", "getInfo")
 			if code != 1 || !strings.Contains(diag, tc.class) || strings.Contains(out+diag, "SENTINEL") ||
 				strings.Contains(out+diag, fixtureKey) {
 				t.Fatalf("unsafe or missing %s diagnostic", tc.class)
@@ -304,7 +322,7 @@ func TestRepoHygiene(t *testing.T) {
 	}
 	if !reflect.DeepEqual(
 		keys,
-		[]string{"UNIFI_CONSOLE_URL", "UNIFI_API_KEY", "UNIFI_SITE_ID", "UNIFI_CA_FILE", "UNIFI_TLS_SERVER_NAME"},
+		[]string{"UNIFI_API_KEY", "UNIFI_CONSOLE_ID", "UNIFI_SITE_ID"},
 	) ||
 		!strings.Contains(string(data), "single-quote") {
 		t.Fatal("example keys or guidance differ")
@@ -319,13 +337,16 @@ func TestSnapshotRedactsJSONEscapedKey(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	mock := mockconsole.NewScenario(key, map[string]mockconsole.Reply{
+	mock, fixtureErr := mockconsole.NewScenario(key, map[string]mockconsole.Reply{
 		"GET /v1/info":            {Body: `{"applicationVersion":"11.0.104"}`},
 		"GET /v1/sites":           {Items: []string{string(siteBody)}},
 		"GET /v1/pending-devices": {Items: []string{}},
 	})
+	if fixtureErr != nil {
+		t.Fatal(fixtureErr)
+	}
 	t.Cleanup(mock.Close)
-	f := cliFile(t, mock.Server)
+	f := cliFile(t)
 	data, err := os.ReadFile(f)
 	if err != nil {
 		t.Fatal(err)
@@ -335,7 +356,16 @@ func TestSnapshotRedactsJSONEscapedKey(t *testing.T) {
 		t.Fatal(writeErr)
 	}
 	out := filepath.Join(t.TempDir(), "baseline", "snapshot.json")
-	code, _, _ := invoke(t, "--env-file", f, "baseline", "--site", absentSite, "--out", out)
+	code, _, _ := invokeWithContext(
+		cloudContext(t, mock.Cloud),
+		"--env-file",
+		f,
+		"baseline",
+		"--site",
+		absentSite,
+		"--out",
+		out,
+	)
 	data, err = os.ReadFile(out)
 	if err != nil || code != 3 || !json.Valid(data) || bytes.Contains(data, []byte("quoted-key")) ||
 		!bytes.Contains(data, []byte("[REDACTED]")) {

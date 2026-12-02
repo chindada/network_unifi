@@ -3,7 +3,6 @@ package baseline_test
 import (
 	"context"
 	"encoding/json"
-	"encoding/pem"
 	"os"
 	"path/filepath"
 	"slices"
@@ -165,25 +164,30 @@ func client(t *testing.T, r routes) (*unifi.Client, *mockconsole.Scenario) {
 // clientKey is client with a caller-chosen synthetic API key.
 func clientKey(t *testing.T, r routes, testKey string) (*unifi.Client, *mockconsole.Scenario) {
 	t.Helper()
-	console := mockconsole.NewScenario(testKey, r)
-	t.Cleanup(console.Close)
-	ca := filepath.Join(t.TempDir(), "ca.pem")
-	if err := os.WriteFile(
-		ca,
-		pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: console.Certificate().Raw}),
-		0o600,
-	); err != nil {
+	console, err := mockconsole.NewScenario(testKey, r)
+	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(console.Close)
 	key, err := unifi.NewSecret(testKey)
 	if err != nil {
 		t.Fatal(err)
 	}
-	c, err := unifi.New(unifi.Config{ConsoleURL: console.URL, APIKey: key, CAFile: ca}, unifi.WithRPS(100000))
+	c, err := unifi.New(unifi.Config{ConsoleID: mockconsole.ConsoleID, APIKey: key})
 	if err != nil {
 		t.Fatal(err)
 	}
 	return c, console
+}
+
+// scenarioContext binds each baseline run to its own offline console.
+func scenarioContext(t *testing.T, console *mockconsole.Scenario) context.Context {
+	t.Helper()
+	ctx, err := console.Context(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	return ctx
 }
 
 func fixedNow() time.Time { return time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC) }
@@ -194,7 +198,7 @@ func collect(t *testing.T, r routes, opts baseline.CollectOptions) (baseline.Sna
 	if opts.Now == nil {
 		opts.Now = fixedNow
 	}
-	s, err := baseline.Collect(context.Background(), c, opts)
+	s, err := baseline.Collect(scenarioContext(t, console), c, opts)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -279,7 +283,6 @@ func TestCollectSnapshotRepeatable(t *testing.T) {
 		baseline.CollectOptions{SiteID: siteA, Now: func() time.Time { return fixedNow().Add(time.Hour) }},
 	)
 	a.GeneratedAt, b.GeneratedAt = "", ""
-	a.ConsoleOrigin, b.ConsoleOrigin = "", "" // two fixtures listen on different ports
 	ja, _ := json.Marshal(a)
 	jb, _ := json.Marshal(b)
 	if string(ja) != string(jb) {
@@ -504,8 +507,12 @@ func TestSnapshotScrubsEscapedCredential(t *testing.T) {
 			) + ` post"}`,
 		)
 	})
-	kc, _ := clientKey(t, r, key)
-	snap, err := baseline.Collect(context.Background(), kc, baseline.CollectOptions{SiteID: siteA, Now: fixedNow})
+	kc, console := clientKey(t, r, key)
+	snap, err := baseline.Collect(
+		scenarioContext(t, console),
+		kc,
+		baseline.CollectOptions{SiteID: siteA, Now: fixedNow},
+	)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -703,5 +710,27 @@ func TestRepairR2References(t *testing.T) {
 	sec, got = run(`{"referenceResources":[]}`)
 	if len(sec.Warnings) != 0 || hit(got, "G2", "networkReferences") {
 		t.Fatalf("valid empty: warnings %v rules %+v", sec.Warnings, got.Rules)
+	}
+}
+
+// TestCloudSnapshotCompatibility checks collection and the backward-compatible v1 JSON shape.
+func TestCloudSnapshotCompatibility(t *testing.T) {
+	t.Parallel()
+
+	snapshot, _ := collect(t, fixture(nil), baseline.CollectOptions{
+		SiteID: siteC, ConnectorConsoleID: "fixture:" + testKey,
+	})
+	if snapshot.Schema != baseline.SchemaVersion || snapshot.ConsoleOrigin != unifi.CloudOrigin ||
+		snapshot.ConnectorConsoleID != "fixture:[REDACTED]" {
+		t.Fatal("wrong cloud provenance or schema")
+	}
+	var old baseline.Snapshot
+	if err := json.Unmarshal(
+		[]byte(`{"schema":"unifi-baseline/v1","consoleOrigin":"https://old-console.test"}`),
+		&old,
+	); err != nil ||
+		old.ConsoleOrigin != "https://old-console.test" ||
+		old.ConnectorConsoleID != "" {
+		t.Fatal("old v1 provenance did not load")
 	}
 }

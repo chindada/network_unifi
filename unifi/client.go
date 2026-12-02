@@ -1,4 +1,4 @@
-// Package unifi provides a GET-only client for the pinned integration API.
+// Package unifi provides read and explicitly allowlisted write APIs for UniFi Cloud Connector.
 package unifi
 
 import (
@@ -12,46 +12,44 @@ import (
 )
 
 const (
-	defaultCallTimeout      = 30 * time.Second
-	defaultMaxResponseBytes = 16 << 20
-	defaultRPS              = 5
+	defaultCallTimeout      = 25 * time.Second
+	defaultMaxResponseBytes = 10_000_000
+	consoleInterval         = time.Minute / 100
 	defaultMaxPageRequests  = 1000
 )
 
-// Client sends catalogued GET requests. Its gate keeps network operations sequential.
+// Client sends catalogued reads and allowlisted writes through one sequential Connector budget.
 type Client struct {
 	// cfg is a pointer so that fmt's reflection over a Client value prints an address
 	// instead of the unexported Secret bytes; String and GoString cover pointer formatting.
-	cfg        *Config
-	origin     string
-	options    clientOptions
-	transport  http.RoundTripper
-	gate       chan struct{}
-	tokens     float64
-	refilledAt time.Time
+	cfg         *Config
+	options     clientOptions
+	transport   http.RoundTripper
+	gate        chan struct{}
+	nextAttempt time.Time
 }
 
 // clientOptions controls time, memory, request pacing and safe diagnostics.
 type clientOptions struct {
 	timeout          time.Duration
 	maxResponseBytes int64
-	rps              int
+	interval         time.Duration
 	logger           *slog.Logger
 	// maxPageRequests bounds every Pages traversal independently of page size (spec Section 10).
 	maxPageRequests int
 }
 
-// Option adjusts a GET client's resource limits or logger.
+// Option adjusts a client's resource limits or logger.
 // Options cannot replace its transport or allow another HTTP method.
 type Option func(*clientOptions) error
 
-// WithTimeout sets the overall Call deadline, including retries and body reads.
+// WithTimeout sets the overall operation deadline, including waits and body reads.
 func WithTimeout(timeout time.Duration) Option {
 	return func(options *clientOptions) error {
 		if timeout <= 0 {
 			return invalidConfig("timeout")
 		}
-		options.timeout = timeout
+		options.timeout = min(timeout, defaultCallTimeout)
 		return nil
 	}
 }
@@ -62,18 +60,18 @@ func WithMaxResponseBytes(limit int64) Option {
 		if limit <= 0 || limit == math.MaxInt64 {
 			return invalidConfig("max response bytes")
 		}
-		options.maxResponseBytes = limit
+		options.maxResponseBytes = min(limit, defaultMaxResponseBytes)
 		return nil
 	}
 }
 
-// WithRPS sets the token refill rate. The bucket admits bursts of five requests.
+// WithRPS lowers the request rate below the cloud ceiling when requested.
 func WithRPS(rps int) Option {
 	return func(options *clientOptions) error {
 		if rps <= 0 {
 			return invalidConfig("requests per second")
 		}
-		options.rps = rps
+		options.interval = max(consoleInterval, time.Second/time.Duration(rps))
 		return nil
 	}
 }
@@ -101,14 +99,18 @@ func WithMaxPageRequests(n int) Option {
 
 // New validates configuration and builds the TLS transport without making a request.
 func New(cfg Config, opts ...Option) (*Client, error) {
-	origin, err := cfg.validate()
-	if err != nil {
+	if err := cfg.validate(); err != nil {
 		return nil, err
 	}
+	return newClient(cfg, opts...)
+}
+
+// newClient builds the shared reader for Network calls or key-only host bootstrap.
+func newClient(cfg Config, opts ...Option) (*Client, error) {
 	options := clientOptions{
 		timeout:          defaultCallTimeout,
 		maxResponseBytes: defaultMaxResponseBytes,
-		rps:              defaultRPS,
+		interval:         consoleInterval,
 		maxPageRequests:  defaultMaxPageRequests,
 	}
 	for _, opt := range opts {
@@ -119,13 +121,9 @@ func New(cfg Config, opts ...Option) (*Client, error) {
 			return nil, optionErr
 		}
 	}
-	transport, err := newTransport(cfg)
-	if err != nil {
-		return nil, err
-	}
 	return &Client{
-		cfg: &cfg, origin: origin.Scheme + "://" + origin.Host, options: options,
-		transport: transport, gate: make(chan struct{}, 1), tokens: burstCapacity, refilledAt: time.Now(),
+		cfg: &cfg, options: options, gate: make(chan struct{}, 1),
+		transport: newTransport(context.Background()),
 	}, nil
 }
 
@@ -154,13 +152,26 @@ func (c *Client) Call(ctx context.Context, id string, in CallInput) (*RawRespons
 	if req.Method != http.MethodGet {
 		return nil, c.operationError(WriteNotPermitted, op)
 	}
+	return c.sendGET(req, op)
+}
+
+// sendGET serializes reads through the same gate used to pace wire attempts.
+func (c *Client) sendGET(req *http.Request, op catalog.Operation) (*RawResponse, error) {
+	if err := c.enter(req.Context()); err != nil {
+		return nil, c.operationError(transportKind(err), op)
+	}
+	defer func() { <-c.gate }()
+	return c.get(req, op)
+}
+
+// enter acquires the operation slot shared by reads and writes until the deadline.
+func (c *Client) enter(ctx context.Context) error {
 	select {
 	case c.gate <- struct{}{}:
-		defer func() { <-c.gate }()
+		return nil
 	case <-ctx.Done():
-		return nil, c.operationError(transportKind(ctx.Err()), op)
+		return ctx.Err()
 	}
-	return c.get(req, op)
 }
 
 // operationError attaches only scrubbed catalog identifiers to a local error.

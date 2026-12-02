@@ -33,6 +33,7 @@ type Snapshot struct {
 	ToolVersion        string             `json:"toolVersion"`
 	SpecSHA256         string             `json:"specSha256"`
 	ConsoleOrigin      string             `json:"consoleOrigin"`
+	ConnectorConsoleID string             `json:"connectorConsoleId,omitempty"`
 	ApplicationVersion string             `json:"applicationVersion"`
 	VersionMatch       string             `json:"versionMatch"`
 	SiteInventory      Section            `json:"siteInventory"`

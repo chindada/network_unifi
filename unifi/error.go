@@ -16,6 +16,8 @@ const (
 	InvalidParameter         Kind = "invalid_parameter"
 	MissingRequiredParameter Kind = "missing_required_parameter"
 	WriteNotPermitted        Kind = "write_not_permitted"
+	WriteOutcomeUnknown      Kind = "write_outcome_unknown"
+	WriteBodySensitive       Kind = "credential_in_body"
 	RedirectRefused          Kind = "redirect_refused"
 	TLSFailure               Kind = "tls"
 	Timeout                  Kind = "timeout"
@@ -27,6 +29,9 @@ const (
 	PagingInconsistent       Kind = "paging_inconsistent"
 	RateLimited              Kind = "rate_limited"
 )
+
+// CredentialInBody is the typed network name for the SDK's shared credential rejection.
+const CredentialInBody = WriteBodySensitive
 
 // Error exposes fixed or allowlisted diagnostics. Raw server bytes remain separate.
 type Error struct {

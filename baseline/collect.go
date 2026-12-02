@@ -18,13 +18,13 @@ import (
 
 // CollectOptions selects the scope of one baseline run.
 // SiteID empty means every inventory site; ReferenceData adds the DPI and country lists.
-// ConsoleOrigin and ToolVersion are recorded verbatim; Now defaults to [time.Now].
+// ConnectorConsoleID is scrubbed provenance. ToolVersion is recorded verbatim; Now defaults to [time.Now].
 type CollectOptions struct {
-	SiteID        string
-	ReferenceData bool
-	ConsoleOrigin string
-	ToolVersion   string
-	Now           func() time.Time
+	SiteID             string
+	ReferenceData      bool
+	ConnectorConsoleID string
+	ToolVersion        string
+	Now                func() time.Time
 }
 
 // Collect runs the spec Section 13 read-only GET sequence and returns the snapshot.
@@ -36,8 +36,9 @@ func Collect(ctx context.Context, c *unifi.Client, opts CollectOptions) (Snapsho
 		now = time.Now
 	}
 	s := Snapshot{Schema: SchemaVersion, GeneratedAt: now().UTC().Format(time.RFC3339), ToolVersion: opts.ToolVersion,
-		SpecSHA256: catalog.SpecSHA256, ConsoleOrigin: opts.ConsoleOrigin, VersionMatch: "unavailable",
-		ReferenceData: map[string]Section{}}
+		SpecSHA256: catalog.SpecSHA256, ConsoleOrigin: unifi.CloudOrigin, VersionMatch: "unavailable",
+		ConnectorConsoleID: c.Scrub(opts.ConnectorConsoleID),
+		ReferenceData:      map[string]Section{}}
 	if info, err := c.Info(ctx); err == nil {
 		s.ApplicationVersion, s.VersionMatch = info.ApplicationVersion, info.VersionMatch
 	}

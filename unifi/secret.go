@@ -1,6 +1,7 @@
 package unifi
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -35,12 +36,44 @@ func (Secret) Format(state fmt.State, _ rune) { _, _ = io.WriteString(state, red
 // MarshalJSON encodes only the marker, never the original key.
 func (Secret) MarshalJSON() ([]byte, error) { return json.Marshal(redacted) }
 
+// encodedForms lists the raw key and both encodings used by requests.
+func (s Secret) encodedForms() [3]string {
+	return [3]string{s.value, url.QueryEscape(s.value), url.PathEscape(s.value)}
+}
+
+// contains identifies credential material even when the input equals a redaction marker.
+func (s Secret) contains(text string) bool {
+	if s.value == "" {
+		return false
+	}
+	for _, key := range s.encodedForms() {
+		if strings.Contains(text, key) {
+			return true
+		}
+	}
+	return false
+}
+
+// containsJSON checks decoded string values and object keys, including escaped keys.
+func (s Secret) containsJSON(data []byte) bool {
+	decoder := json.NewDecoder(bytes.NewReader(data))
+	decoder.UseNumber()
+	for {
+		token, err := decoder.Token()
+		if err != nil {
+			return false
+		}
+		if text, ok := token.(string); ok && s.contains(text) {
+			return true
+		}
+	}
+}
+
 // Scrub replaces raw and URL-encoded credential text before it reaches diagnostics.
 func (cfg Config) Scrub(text string) string {
-	key := cfg.APIKey.value
-	if key == "" {
+	if cfg.APIKey.value == "" {
 		return text
 	}
-	return strings.NewReplacer(url.QueryEscape(key), redacted, url.PathEscape(key), redacted, key, redacted).
-		Replace(text)
+	keys := cfg.APIKey.encodedForms()
+	return strings.NewReplacer(keys[1], redacted, keys[2], redacted, keys[0], redacted).Replace(text)
 }

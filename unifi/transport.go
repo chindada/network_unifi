@@ -12,47 +12,56 @@ import (
 	"time"
 
 	"github.com/chindada/network_unifi/catalog"
+	"github.com/chindada/network_unifi/internal/wirefixture"
 )
 
 const (
-	burstCapacity         = 5
 	maxRetries            = 2
 	dialTimeout           = 10 * time.Second
-	dialKeepAlive         = 30 * time.Second
 	tlsHandshakeTimeout   = 10 * time.Second
 	responseHeaderTimeout = 20 * time.Second
-	idleConnTimeout       = 90 * time.Second
 	maxRetryAfterSeconds  = 30
 )
 
-// newTransport selects system roots or an exclusive supplied PEM pool without proxies.
-func newTransport(cfg Config) (*http.Transport, error) {
-	roots, err := trustRoots(cfg.CAFile)
-	if err != nil {
-		return nil, err
-	}
-	dialer := &net.Dialer{Timeout: dialTimeout, KeepAlive: dialKeepAlive}
-	return &http.Transport{
-		Proxy:                 nil,
+// newTransport pins system TLS unless the request context binds an internal loopback fixture.
+// Fresh connections keep net/http from silently replaying a GET on a stale pooled socket.
+func newTransport(ctx context.Context) *http.Transport {
+	dialer := &net.Dialer{Timeout: dialTimeout}
+	transport := &http.Transport{
 		DialContext:           dialer.DialContext,
 		TLSHandshakeTimeout:   tlsHandshakeTimeout,
 		ResponseHeaderTimeout: responseHeaderTimeout,
-		IdleConnTimeout:       idleConnTimeout,
-		TLSClientConfig: &tls.Config{
-			MinVersion: tls.VersionTLS12, RootCAs: roots.pool, ServerName: cfg.TLSServerName,
-		},
-	}, nil
+		DisableKeepAlives:     true,
+		TLSClientConfig:       &tls.Config{MinVersion: tls.VersionTLS12},
+	}
+	if binding, ok := wirefixture.FromContext(ctx); ok {
+		binding.Configure(transport)
+	}
+	return transport
+}
+
+// newWriteTransport retains the verified settings and selects a fresh HTTP/1.1 connection.
+func newWriteTransport(ctx context.Context) *http.Transport {
+	transport := newTransport(ctx)
+	transport.TLSNextProto = map[string]func(string, *tls.Conn) http.RoundTripper{}
+	transport.Protocols = new(http.Protocols)
+	transport.Protocols.SetHTTP1(true)
+	return transport
 }
 
 // get performs sequential GET attempts with an overall request deadline.
 func (c *Client) get(req *http.Request, op catalog.Operation) (*RawResponse, error) {
 	ctx := req.Context()
+	transport := c.transport
+	if _, bound := wirefixture.FromContext(ctx); bound {
+		transport = newTransport(ctx)
+	}
 	for attempt := 0; ; attempt++ {
-		if err := c.takeToken(ctx); err != nil {
+		if err := c.pace(ctx); err != nil {
 			return nil, c.operationError(transportKind(err), op)
 		}
 
-		result, shouldRetry, retryAfter, err := c.getAttempt(req, op)
+		result, shouldRetry, retryAfter, err := c.getAttempt(transport, req, op)
 		if attempt == maxRetries || !shouldRetry {
 			return result, err
 		}
@@ -63,12 +72,16 @@ func (c *Client) get(req *http.Request, op catalog.Operation) (*RawResponse, err
 }
 
 // getAttempt distinguishes failures before a response from retryable response statuses.
-func (c *Client) getAttempt(req *http.Request, op catalog.Operation) (*RawResponse, bool, string, error) {
+func (c *Client) getAttempt(
+	transport http.RoundTripper,
+	req *http.Request,
+	op catalog.Operation,
+) (*RawResponse, bool, string, error) {
 	ctx := req.Context()
 	start := time.Now()
 	var firstByte atomic.Bool
 	trace := &httptrace.ClientTrace{GotFirstResponseByte: func() { firstByte.Store(true) }}
-	resp, err := c.transport.RoundTrip(req.WithContext(httptrace.WithClientTrace(ctx, trace)))
+	resp, err := transport.RoundTrip(req.WithContext(httptrace.WithClientTrace(ctx, trace)))
 	if err != nil {
 		kind := transportKind(err)
 		retry := !firstByte.Load() && ctx.Err() == nil && (kind == Network || kind == Timeout)
@@ -91,28 +104,16 @@ func (c *Client) getAttempt(req *http.Request, op catalog.Operation) (*RawRespon
 	return result, retry, retryAfter, err
 }
 
-// takeToken refills the shared bucket under the Call gate and honors cancellation.
-func (c *Client) takeToken(ctx context.Context) error {
-	for {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		now := time.Now()
-		rate := float64(c.options.rps)
-		c.tokens = min(burstCapacity, c.tokens+now.Sub(c.refilledAt).Seconds()*rate)
-		c.refilledAt = now
-		if c.tokens >= 1 {
-			c.tokens--
-			return nil
-		}
-		delay := max(time.Nanosecond, time.Duration((1-c.tokens)/rate*float64(time.Second)))
-		if err := pause(ctx, delay); err != nil {
-			return err
-		}
+// pace starts at most one wire attempt per interval. The caller holds the shared gate.
+func (c *Client) pace(ctx context.Context) error {
+	if err := pause(ctx, time.Until(c.nextAttempt)); err != nil {
+		return err
 	}
+	c.nextAttempt = time.Now().Add(c.options.interval)
+	return nil
 }
 
-// pause waits for token refill or retry delay without blocking cancellation.
+// pause waits for request pacing or retry delay without blocking cancellation.
 func pause(ctx context.Context, delay time.Duration) error {
 	if delay <= 0 {
 		return ctx.Err()

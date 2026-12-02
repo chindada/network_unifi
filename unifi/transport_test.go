@@ -3,20 +3,13 @@ package unifi_test
 import (
 	"bytes"
 	"context"
-	"crypto/ed25519"
-	"crypto/rand"
-	"crypto/tls"
-	"crypto/x509"
-	"encoding/pem"
 	"io"
 	"log/slog"
-	"math/big"
 	"net/http"
 	"net/http/httptest"
 	"net/http/httptrace"
+	"net/netip"
 	"net/url"
-	"os"
-	"path/filepath"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -25,41 +18,60 @@ import (
 	"github.com/chindada/network_unifi/unifi"
 
 	"github.com/chindada/network_unifi/catalog"
+	"github.com/chindada/network_unifi/internal/mockconsole"
+	"github.com/chindada/network_unifi/internal/wirefixture"
 )
 
-// tlsFixture starts a loopback console and registers cleanup with the test.
+// tlsFixture starts an api.ui.com loopback peer and registers cleanup.
 func tlsFixture(t *testing.T, handler http.Handler) *httptest.Server {
 	t.Helper()
-	server := httptest.NewUnstartedServer(handler)
-	server.Config.ErrorLog = slog.NewLogLogger(slog.DiscardHandler, slog.LevelError)
-	server.StartTLS()
-	t.Cleanup(server.Close)
-	return server
-}
-
-// mockConfig trusts just the fixture certificate and uses a synthetic credential.
-func mockConfig(t *testing.T, server *httptest.Server) unifi.Config {
-	t.Helper()
-	ca := filepath.Join(t.TempDir(), "console.pem")
-	cert := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: server.Certificate().Raw})
-	if err := os.WriteFile(ca, cert, 0o600); err != nil {
+	fixture, err := mockconsole.NewCloud(handler)
+	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(fixture.Close)
+	return fixture.Server
+}
+
+// fixtureContext bounds a request context to one loopback peer and certificate.
+func fixtureContext(ctx context.Context, t *testing.T, server *httptest.Server) context.Context {
+	t.Helper()
+	addr, err := netip.ParseAddrPort(server.Listener.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	bound, err := wirefixture.Bind(ctx, addr, server.Certificate())
+	if err != nil {
+		t.Fatal(err)
+	}
+	return bound
+}
+
+// mockConfig returns a synthetic Cloud Connector identity for fixtures.
+func mockConfig(t *testing.T, _ *httptest.Server) unifi.Config {
+	t.Helper()
 	key, err := unifi.NewSecret(wireKey)
 	if err != nil {
 		t.Fatal(err)
 	}
-	return unifi.Config{ConsoleURL: server.URL, APIKey: key, CAFile: ca}
+	return unifi.Config{ConsoleID: mockconsole.ConsoleID, APIKey: key}
 }
 
-// newMockClient leaves transport verification enabled while speeding up fixture pacing.
+// newMockClient binds existing SDK suites to one TLS peer and shortens their pace.
 func newMockClient(t *testing.T, server *httptest.Server, opts ...unifi.Option) *unifi.Client {
 	t.Helper()
-	c, err := unifi.New(mockConfig(t, server), append([]unifi.Option{unifi.WithRPS(10000)}, opts...)...)
+	c, err := unifi.New(mockConfig(t, server), opts...)
 	if err != nil {
 		t.Fatal(err)
 	}
+	useFixture(t, c, server)
 	return c
+}
+
+// useFixture adapts earlier suites that call SDK methods with an unbound context.
+func useFixture(t *testing.T, c *unifi.Client, server *httptest.Server) {
+	t.Helper()
+	c.UseFixtureForTest(fixtureContext(t.Context(), t, server))
 }
 
 func TestSuccessClassification(t *testing.T) {
@@ -127,7 +139,7 @@ func TestTLSAndRedirects(t *testing.T) {
 			var logs bytes.Buffer
 			logger := slog.New(slog.NewTextHandler(&logs, &slog.HandlerOptions{Level: slog.LevelDebug}))
 			server := tlsFixture(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				if r.URL.Path != "/proxy/network/integration/v1/info" {
+				if r.URL.Path != mockconsole.ConnectorMount+"/v1/info" {
 					followed.Add(1)
 				}
 				if test.location != "" {
@@ -151,56 +163,32 @@ func TestTLSAndRedirects(t *testing.T) {
 			}
 		})
 	}
-	server := dnsFixture(t)
-	cfg := mockConfig(t, server)
-	run := func(cfg unifi.Config) error {
-		c, err := unifi.New(cfg)
-		if err != nil {
-			return err
-		}
-		_, err = c.Call(t.Context(), catalog.GetInfo, unifi.CallInput{})
-		return err
-	}
-	assertKind(t, run(cfg), unifi.TLSFailure) // Trust is present, but the dial IP has no SAN.
-	cfg.TLSServerName = "console.test"
-	if err := run(cfg); err != nil {
-		t.Fatalf("DNS SAN override: %v", err)
-	}
-	cfg.TLSServerName = "other.test"
-	assertKind(t, run(cfg), unifi.TLSFailure)
-	cfg.TLSServerName = "127.0.0.1"
-	assertKind(t, run(cfg), unifi.ConfigInvalid)
-	cfg.TLSServerName = "console.test"
-	cfg.CAFile = ""
-	assertKind(t, run(cfg), unifi.ConfigInvalid)
-	cfg.TLSServerName = ""
-	assertKind(t, run(cfg), unifi.TLSFailure)
 }
 
-// dnsFixture demonstrates a valid DNS SAN without a matching 127.0.0.1 IP SAN.
-func dnsFixture(t *testing.T) *httptest.Server {
-	t.Helper()
-	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+func TestConnectorTrust(t *testing.T) {
+	t.Parallel()
+
+	server := tlsFixture(t, http.NotFoundHandler())
+	wrong := tlsFixture(t, http.NotFoundHandler())
+	client, err := unifi.New(mockConfig(t, server))
 	if err != nil {
 		t.Fatal(err)
 	}
-	now := time.Now()
-	template := &x509.Certificate{SerialNumber: big.NewInt(1), DNSNames: []string{"console.test"},
-		NotBefore: now.Add(-time.Minute), NotAfter: now.Add(time.Hour), KeyUsage: x509.KeyUsageDigitalSignature,
-		ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth}}
-	der, err := x509.CreateCertificate(rand.Reader, template, template, pub, priv)
+	transport := client.TransportForTest().(*http.Transport)
+	if transport.TLSClientConfig.RootCAs != nil || transport.TLSClientConfig.ServerName != "" ||
+		transport.TLSClientConfig.InsecureSkipVerify || transport.Proxy != nil {
+		t.Fatal("production transport must use verified system TLS without a proxy")
+	}
+	addr, err := netip.ParseAddrPort(server.Listener.Addr().String())
 	if err != nil {
 		t.Fatal(err)
 	}
-	server := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		_, _ = io.WriteString(w, "{}")
-	}))
-	server.Config.ErrorLog = slog.NewLogLogger(slog.DiscardHandler, slog.LevelError)
-	server.TLS = &tls.Config{Certificates: []tls.Certificate{{Certificate: [][]byte{der}, PrivateKey: priv}}}
-	server.StartTLS()
-	t.Cleanup(server.Close)
-	return server
+	ctx, err := wirefixture.Bind(t.Context(), addr, wrong.Certificate())
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = client.Call(ctx, catalog.GetInfo, unifi.CallInput{})
+	assertKind(t, err, unifi.TLSFailure)
 }
 
 func TestTransportLimitsAndRetry(t *testing.T) {
@@ -380,5 +368,107 @@ func TestRedirectOriginUsesDNSCaseAndDefaultPort(t *testing.T) {
 	}
 	if class := unifi.ForTestRedirectClass(origin, "https://CONSOLE.test:443/elsewhere"); class != "same_origin" {
 		t.Fatalf("origin classification = %q", class)
+	}
+}
+
+// TestConnectorReadBudget checks the default cloud pace before the next wire attempt.
+func TestConnectorReadBudget(t *testing.T) {
+	t.Parallel()
+
+	var attempts atomic.Int32
+	server := tlsFixture(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		attempts.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, "{}")
+	}))
+	ctx := fixtureContext(t.Context(), t, server)
+	c, err := unifi.New(mockConfig(t, server))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, callErr := c.Call(ctx, catalog.GetInfo, unifi.CallInput{}); callErr != nil {
+		t.Fatal(callErr)
+	}
+	short, cancel := context.WithTimeout(ctx, 50*time.Millisecond)
+	defer cancel()
+	_, err = c.Call(short, catalog.GetInfo, unifi.CallInput{})
+	assertKind(t, err, unifi.Timeout)
+	if got := attempts.Load(); got != 1 {
+		t.Fatalf("wire attempts = %d", got)
+	}
+}
+
+// TestConnectorReadCeilings exercises the hard cloud caps with higher caller limits.
+func TestConnectorReadCeilings(t *testing.T) {
+	t.Parallel()
+
+	const (
+		cloudBodyLimit = 10_000_000
+		cloudDeadline  = 25 * time.Second
+		callerDeadline = 30 * time.Second
+	)
+	server := tlsFixture(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, strings.Repeat(" ", cloudBodyLimit)+"{}")
+	}))
+	ctx := fixtureContext(t.Context(), t, server)
+	c, err := unifi.New(
+		mockConfig(t, server), unifi.WithTimeout(callerDeadline), unifi.WithMaxResponseBytes(cloudBodyLimit+100),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = c.Call(ctx, catalog.GetInfo, unifi.CallInput{})
+	assertKind(t, err, unifi.ResponseTooLarge)
+
+	c, err = unifi.New(mockConfig(t, server), unifi.WithTimeout(callerDeadline))
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.SetTransportForTest(roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		deadline, ok := r.Context().Deadline()
+		if remaining := time.Until(deadline); !ok || remaining <= 0 || remaining > cloudDeadline {
+			t.Error("request deadline exceeds the cloud ceiling")
+		}
+		return &http.Response{StatusCode: http.StatusBadRequest, Body: http.NoBody}, nil
+	}))
+	_, err = c.Call(t.Context(), catalog.GetInfo, unifi.CallInput{})
+	assertKind(t, err, unifi.APIStatus)
+}
+
+// TestCloudAPIErrorBodyCap exercises the lower caller limit on both GET entry points.
+func TestCloudAPIErrorBodyCap(t *testing.T) {
+	t.Parallel()
+
+	const limit = 16
+	server := tlsFixture(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.URL.Path == "/v1/hosts" {
+			w.WriteHeader(http.StatusUnauthorized)
+		} else {
+			w.WriteHeader(http.StatusBadRequest)
+		}
+		_, _ = io.WriteString(w, `{"message":"BODY_SENTINEL `+wireKey+`","code":"CODE_SENTINEL"}`)
+	}))
+	ctx := fixtureContext(t.Context(), t, server)
+	cfg := mockConfig(t, server)
+	c, err := unifi.New(cfg, unifi.WithMaxResponseBytes(limit))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, networkErr := c.Call(ctx, catalog.GetInfo, unifi.CallInput{})
+	_, hostsErr := unifi.ListHosts(ctx, cfg.APIKey, unifi.WithMaxResponseBytes(limit))
+	for status, callErr := range map[int]error{http.StatusBadRequest: networkErr, http.StatusUnauthorized: hostsErr} {
+		e := assertKind(t, callErr, unifi.APIStatus)
+		if e.Status != status || len(e.RawBody()) != limit || e.Code != "" {
+			t.Errorf(
+				"error status %d, body length %d, expected status %d and %d bytes",
+				e.Status,
+				len(e.RawBody()),
+				status,
+				limit,
+			)
+		}
+		requireNoLeak(t, e, "SENTINEL", wireKey)
 	}
 }

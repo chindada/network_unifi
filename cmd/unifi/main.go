@@ -1,4 +1,4 @@
-// Command unifi collects a GET-only baseline and evaluates snapshots offline.
+// Command unifi uses Cloud Connector for inventory and guarded mutations.
 package main
 
 import (
@@ -25,9 +25,9 @@ const (
 	failure         = 1
 	usage           = 2
 	incomplete      = 3
-	defaultTimeout  = 30 * time.Second
-	defaultMaxBytes = 16 << 20
-	defaultRPS      = 5
+	defaultTimeout  = 25 * time.Second
+	defaultMaxBytes = 10_000_000
+	defaultRPS      = 2
 )
 
 func main() {
@@ -39,6 +39,7 @@ func main() {
 
 // settings binds global flags before the command or alongside command flags.
 type settings struct {
+	stdin    io.Reader
 	environ  []string
 	envFile  string
 	timeout  time.Duration
@@ -98,10 +99,19 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 // gives config-reading commands the supplied environment overlay.
 func runWithEnv(ctx context.Context, args []string, stdout, stderr io.Writer, environ []string) int {
 	o := output{stdout: stdout, stderr: stderr}
-	s := settings{environ: environ, timeout: defaultTimeout, maxBytes: defaultMaxBytes, rps: defaultRPS}
+	s := settings{
+		stdin:    os.Stdin,
+		environ:  environ,
+		timeout:  defaultTimeout,
+		maxBytes: defaultMaxBytes,
+		rps:      defaultRPS,
+	}
 	global := s.flags("unifi")
 	if err := global.Parse(args); err != nil {
-		return o.fail(usage, "usage: unifi [global flags] <catalog|config|info|sites|get|baseline|topology>")
+		return o.fail(
+			usage,
+			"usage: unifi [global flags] <catalog|config|hosts|info|sites|get|write|network|baseline|topology>",
+		)
 	}
 	args = global.Args()
 	if len(args) == 0 {
@@ -120,10 +130,16 @@ func runWithEnv(ctx context.Context, args []string, stdout, stderr io.Writer, en
 		return topology(s, args, o)
 	case "get":
 		return runGet(ctx, s, args, o)
+	case "write":
+		return runWrite(ctx, s, args, o)
+	case "network":
+		return runNetwork(ctx, s, args, o)
 	case "baseline":
 		return runBaseline(ctx, s, args, o)
 	case "config":
 		return runConfigCheck(s, args, o)
+	case "hosts":
+		return runHosts(ctx, s, args, o)
 	case "info", "sites":
 		return runInfoOrSites(ctx, s, command, args, o)
 	default:
@@ -226,11 +242,11 @@ func runBaseline(ctx context.Context, s settings, args []string, o output) int {
 		*site = cfg.SiteID
 	}
 	snapshot, err := baseline.Collect(ctx, c, baseline.CollectOptions{
-		SiteID:        *site,
-		ReferenceData: *refs,
-		ConsoleOrigin: cfg.ConsoleURL,
-		ToolVersion:   "0.1.0",
-		Now:           func() time.Time { return now },
+		SiteID:             *site,
+		ReferenceData:      *refs,
+		ConnectorConsoleID: cfg.ConsoleID,
+		ToolVersion:        "0.1.0",
+		Now:                func() time.Time { return now },
 	})
 	if err != nil {
 		return o.fail(failure, err.Error())
